@@ -127,8 +127,24 @@ async def decay_client_failures() -> None:
 
 #----- Parallelism/prefetch factor scaled by the number of clients
 def get_parallel_prefetch(client_count: int) -> tuple[int, int]:
-    value = min(max(math.ceil(client_count / 5), 1), 5)
-    return value, value
+    """Chunks fetched at once for the bot pool: one per bot (2..6), or the 'stream_parallel_bots' setting."""
+    forced = _int_setting("stream_parallel_bots", 0)
+    value = forced if forced > 0 else min(max(client_count + 1, 2), 6)
+    value = min(max(value, 1), 8)
+    return value, value + 2
+
+
+def _userbot_parallel() -> tuple[int, int]:
+    """Chunks fetched at once through the Telegram user session ('stream_parallel_userbot', default 3)."""
+    value = min(max(_int_setting("stream_parallel_userbot", 3), 1), 6)
+    return value, value + 2
+
+
+def _int_setting(key: str, default: int) -> int:
+    try:
+        return int(SettingsManager.current().to_dict().get(key, default) or default)
+    except (TypeError, ValueError):
+        return default
 
 
 #----- Reuse (or lazily create) the cached ByteStreamer for a client index
@@ -144,7 +160,7 @@ def warm_streamers() -> None:
 
 
 def _prefetch_for(index: int) -> tuple[int, int]:
-    return (1, 1) if index == USERBOT_CLIENT_INDEX else get_parallel_prefetch(len(_clients()) - 1)
+    return _userbot_parallel() if index == USERBOT_CLIENT_INDEX else get_parallel_prefetch(len(_clients()) - 1)
 
 
 #----- Run fetch(streamer) on the Userbot when it is the default streamer, else (or on failure) on the bot pool
@@ -534,10 +550,10 @@ async def global_media_streamer(request: Request, chat_id: int, msg_id: int, tok
         last_part_cut=last_part_cut,
         part_count=part_count,
         chunk_size=chunk_size,
-        prefetch=1,
+        prefetch=_userbot_parallel()[1],
         stream_id=stream_id,
         meta=meta,
-        parallelism=1,
+        parallelism=_userbot_parallel()[0],
         request=request,
         chat_id=chat_id,
         message_id=msg_id,
@@ -585,7 +601,7 @@ async def global_virtual_media_streamer(request: Request, parts_payload: list, t
     body_gen = virtual_stream_generator(
         parts=parts, start=start, end=end, chunk_size=chunk_size,
         streamer=streamer, client_index=USERBOT_CLIENT_INDEX, request=request, meta=meta,
-        stream_id=stream_id, parallelism=1, prefetch_count=1,
+        stream_id=stream_id, parallelism=_userbot_parallel()[0], prefetch_count=_userbot_parallel()[1],
     )
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
@@ -671,7 +687,7 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
 async def global_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None):
     return await _zip_media_streamer(
         request, parts_payload, token, token_data, stream_id_hash,
-        _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False, 1, 1,
+        _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False, *_userbot_parallel(),
     )
 
 
