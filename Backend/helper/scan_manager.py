@@ -437,6 +437,13 @@ class ScanManager:
             s["counters"]["skipped_meta"] += 1
             return
 
+        #----- Channel catalogs: a scan also refreshes the raw file index
+        try:
+            from Backend.helper import channel_index
+            await channel_index.record_message(message, "bot")
+        except Exception as e:
+            LOGGER.warning(f"[ScanManager] channel index record failed for msg {message.id}: {e}")
+
         #----- Subtitle files: match to a title and store, don't treat as media
         sub_name = message.document.file_name if message.document else ""
         if sub_name and is_subtitle_file(sub_name):

@@ -63,6 +63,10 @@ _DEFAULTS: Dict[str, Any] = {
     "fanart_shuffle": False,
     "fanart_shuffle_interval": 5,
     "fanart_low_res_poster": True,
+    "channel_catalogs": False,
+    "channel_catalog_title_streams": True,
+    "channel_catalog_user_channels": [],
+    "channel_catalog_channels": [],
 }
 
 
@@ -375,7 +379,7 @@ class SettingsManager:
     @staticmethod
     def _all_channel_ids(data: dict) -> set:
         ids = set()
-        for key in ("auth_channels", "global_search_channels", "manual_channels", "anime_channels"):
+        for key in ("auth_channels", "global_search_channels", "manual_channels", "anime_channels", "channel_catalog_user_channels", "channel_catalog_channels"):
             for c in (data.get(key) or []):
                 c = str(c).strip()
                 if c:
@@ -526,5 +530,17 @@ class SettingsManager:
         #----- Global Search toggle changed (module reads current() live per call)
         if old.get("global_search") != new.get("global_search") and "global_search" not in results:
             results["global_search"] = "enabled" if new.get("global_search") else "disabled"
+
+        #----- Channel catalogs: (re)index when turned on or the channel set changes
+        cc_keys = ("channel_catalogs", "channel_catalog_user_channels", "channel_catalog_channels", "auth_channels", "manual_channels")
+        if new.get("channel_catalogs") and any(old.get(k) != new.get(k) for k in cc_keys):
+            try:
+                from Backend.helper import channel_index
+                channel_index.schedule_sync()
+                results["channel_catalogs"] = "indexing channels in the background"
+            except Exception as exc:
+                LOGGER.error(f"SettingsManager reinit channel_catalogs: {exc}")
+        elif old.get("channel_catalogs") and not new.get("channel_catalogs"):
+            results["channel_catalogs"] = "disabled"
 
         return results

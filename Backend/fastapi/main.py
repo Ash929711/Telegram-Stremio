@@ -697,6 +697,21 @@ async def update_settings(payload: dict, _: bool = Depends(require_auth)):
     return await update_settings_api(payload)
 
 
+#----- Channel catalogs (raw per-channel file index)
+@app.get("/api/admin/channel-index")
+async def channel_index_status(_: bool = Depends(require_auth)):
+    from Backend.helper import channel_index
+    return await channel_index.status()
+
+@app.post("/api/admin/channel-index/sync")
+async def channel_index_sync(payload: dict, _: bool = Depends(require_auth)):
+    from Backend.helper import channel_index
+    if not channel_index.enabled():
+        return {"started": False, "message": "Turn on Channel Catalogs and save first."}
+    started = channel_index.schedule_sync(rebuild=bool((payload or {}).get("rebuild")))
+    return {"started": started, "message": "Sync started" if started else "A sync is already running"}
+
+
 @app.post("/api/admin/settings/formatter-preview")
 async def formatter_preview(payload: dict, _: bool = Depends(require_auth)):
     from Backend.helper.stream_formatter import PRESETS, build_parse_value, render

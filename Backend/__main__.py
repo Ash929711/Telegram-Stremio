@@ -82,6 +82,9 @@ async def start_services():
         loop.create_task(server.serve())
         loop.create_task(ping())
 
+        from Backend.helper import channel_index
+        channel_index.start_background(db)
+
         link_checker_task = DeadLinkChecker(db, app, check_interval_hours=24)
         loop.create_task(link_checker_task.start())
 

@@ -910,6 +910,159 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
 
 
 
+<!-- ── Channel Catalogs (gdrive-style) ───────────────────────────── -->
+<div class="settings-card">
+    <h2><i class="fa-solid fa-folder-tree"></i> Telegram Files (Drive-style)</h2>
+
+    <label class="toggle-wrap">
+        <input type="checkbox" class="toggle-input" id="channel_catalogs"
+            {% if settings.channel_catalogs %}checked{% endif %}
+            onchange="toggleChannelCatalogFields()">
+        <span class="toggle-track"></span>
+        <span class="toggle-label">
+            <strong>Search &amp; play every file, like a Google Drive addon</strong>
+            <span style="color:var(--text-sec);font-size:0.8rem;display:block">
+                Indexes <strong>every playable file</strong> in your channels (videos, <code>.zip</code> and split
+                <code>.001/.002</code> parts as one item), including files that never matched IMDb/TMDb.
+                Stremio search gets a <strong>📡 Telegram Files</strong> row that searches all of them.
+                Turn off to hide it again; nothing else in your library changes.
+            </span>
+        </span>
+    </label>
+
+    <div id="channel-catalog-fields" style="{% if not settings.channel_catalogs %}display:none{% endif %}">
+        <hr class="divider">
+
+        <label class="toggle-wrap">
+            <input type="checkbox" class="toggle-input" id="channel_catalog_title_streams"
+                {% if settings.channel_catalog_title_streams is not defined or settings.channel_catalog_title_streams %}checked{% endif %}>
+            <span class="toggle-track"></span>
+            <span class="toggle-label">
+                <strong>Find files by name when any title is opened</strong>
+                <span style="color:var(--text-sec);font-size:0.8rem;display:block">
+                    Opening any movie or episode in Stremio (even one not in your library) also lists files
+                    whose names match it, tagged <strong>📡</strong>.
+                </span>
+            </span>
+        </label>
+
+        <hr class="divider">
+
+        <label class="s-label">
+            CATALOG CHANNELS
+            <span style="font-weight:400;text-transform:none;letter-spacing:0">
+                — each one you add here is shown as its own Stremio catalog (newest first).
+            </span>
+        </label>
+        <p style="font-size:0.78rem;color:var(--text-sec);margin-bottom:0.75rem">
+            <i class="fa-solid fa-circle-info"></i>
+            Can be one of your Auth channels or any other channel. Format <code>-100xxxxxxxxxx</code>.
+        </p>
+        <div class="multi-list-items" id="channel_catalog_channels_items">
+            {% for ch in settings.channel_catalog_channels or [] %}
+            {% set t = (settings.channel_titles or {}).get(ch|string, ch|string) %}
+            <div class="multi-item">
+                <span class="channel-chip" data-list="channel_catalog_channels" data-id="{{ ch }}" title="{{ ch }}">{{ t }}</span>
+                <button class="remove-btn" onclick="removeItem(this)" title="Remove">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            {% endfor %}
+        </div>
+        <div class="add-row">
+            <input type="text" id="channel_catalog_channels_new" class="s-input"
+                   placeholder="-100xxxxxxxxxx (channels only)"
+                   onkeydown="if(event.key==='Enter'){event.preventDefault();addItem('channel_catalog_channels')}">
+            <button class="add-btn" onclick="addItem('channel_catalog_channels')">+ Add Channel</button>
+        </div>
+
+        <hr class="divider">
+
+        <label class="s-label">
+            EXTRA SEARCH CHANNELS
+            <span style="font-weight:400;text-transform:none;letter-spacing:0">
+                — searched, but not shown as a catalog. Auth and Manual channels are always searched.
+            </span>
+        </label>
+        <p style="font-size:0.78rem;color:var(--text-sec);margin-bottom:0.75rem">
+            <i class="fa-solid fa-circle-info"></i>
+            Channels where your bot isn't admin are read and streamed through the
+            <strong>Telegram User Session</strong> above (make the bots admin there for faster streaming).
+        </p>
+        <div class="multi-list-items" id="channel_catalog_user_channels_items">
+            {% for ch in settings.channel_catalog_user_channels or [] %}
+            {% set t = (settings.channel_titles or {}).get(ch|string, ch|string) %}
+            <div class="multi-item">
+                <span class="channel-chip" data-list="channel_catalog_user_channels" data-id="{{ ch }}" title="{{ ch }}">{{ t }}</span>
+                <button class="remove-btn" onclick="removeItem(this)" title="Remove">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            {% endfor %}
+        </div>
+        <div class="add-row">
+            <input type="text" id="channel_catalog_user_channels_new" class="s-input"
+                   placeholder="-100xxxxxxxxxx (channels only)"
+                   onkeydown="if(event.key==='Enter'){event.preventDefault();addItem('channel_catalog_user_channels')}">
+            <button class="add-btn" onclick="addItem('channel_catalog_user_channels')">+ Add Channel</button>
+        </div>
+
+        <hr class="divider">
+
+        <label class="s-label">INDEX STATUS</label>
+        <div id="cc-status" style="font-size:0.82rem;color:var(--text-sec)">Loading…</div>
+        <div style="display:flex;gap:0.5rem;margin-top:0.75rem;flex-wrap:wrap">
+            <button type="button" class="add-btn" onclick="ccSync(false)"><i class="fa-solid fa-rotate"></i> Sync now</button>
+            <button type="button" class="add-btn" onclick="ccSync(true)"><i class="fa-solid fa-broom"></i> Rebuild index</button>
+        </div>
+    </div>
+</div>
+
+<script>
+function toggleChannelCatalogFields() {
+    const on = document.getElementById('channel_catalogs').checked;
+    document.getElementById('channel-catalog-fields').style.display = on ? '' : 'none';
+    if (on) ccLoadStatus();
+}
+function ccEsc(t) { const d = document.createElement('div'); d.textContent = t == null ? '' : String(t); return d.innerHTML; }
+async function ccLoadStatus() {
+    const box = document.getElementById('cc-status');
+    if (!box) return;
+    try {
+        const res = await fetch('/api/admin/channel-index');
+        if (!res.ok) throw new Error();
+        const st = await res.json();
+        if (!st.enabled) { box.innerHTML = 'Turn on and <strong>Save Settings</strong> to start indexing.'; return; }
+        let html = `<div><strong>${st.total_files}</strong> files indexed` +
+            (st.running ? ` · <i class="fa-solid fa-spinner fa-spin"></i> syncing ${ccEsc(st.current)}` : '') + `</div>`;
+        if (!st.userbot) html += `<div style="margin-top:0.35rem"><i class="fa-solid fa-circle-info"></i> No Telegram user session: channels where the bot isn't admin are skipped, and the first sync reads bot channels message by message (slower).</div>`;
+        if (st.last_error) html += `<div style="margin-top:0.35rem;color:var(--danger,#e55)">Last error: ${ccEsc(st.last_error)}</div>`;
+        html += '<ul style="margin:0.5rem 0 0 1rem;padding:0">' + (st.channels || []).map(c =>
+            `<li>${ccEsc(c.title)} <span style="opacity:0.7">(${c.source === 'user' ? 'via user session' : c.source === 'bot' ? 'via bots' : 'not synced yet'}${c.catalog ? ' · catalog' : ''})</span> — ${c.files} files</li>`
+        ).join('') + '</ul>';
+        box.innerHTML = html;
+        if (st.running) setTimeout(ccLoadStatus, 5000);
+    } catch (e) { box.textContent = 'Could not load status.'; }
+}
+async function ccSync(rebuild) {
+    if (rebuild && !confirmRebuild()) return;
+    try {
+        const res = await fetch('/api/admin/channel-index/sync', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rebuild: !!rebuild }),
+        });
+        const data = await res.json();
+        showToast(data.message || (data.started ? 'Sync started' : 'Not started'), data.started ? 'success' : 'info', 'Channel Catalogs');
+        setTimeout(ccLoadStatus, 1500);
+    } catch (e) { showToast('Sync request failed.', 'error', 'Channel Catalogs'); }
+}
+function confirmRebuild() {
+    return window.confirm('Clear the channel index and re-read every channel from scratch?');
+}
+document.addEventListener('DOMContentLoaded', () => { if (document.getElementById('channel_catalogs')?.checked) ccLoadStatus(); });
+</script>
+
+
 
 <!-- ── New Content Announcements ──────────────────────────────────── -->
 <div class="settings-card">
@@ -1569,7 +1722,7 @@ function addItem(listKey) {
     const value = newInput.value.trim();
     if (!value) return;
 
-    const channelLists = ['auth_channels', 'global_search_channels', 'manual_channels'];
+    const channelLists = ['auth_channels', 'global_search_channels', 'manual_channels', 'channel_catalog_user_channels', 'channel_catalog_channels'];
     if (channelLists.includes(listKey) && !isValidChannelId(value)) {
         alert('Only channel IDs in -100xxxxxxxxxx format are accepted (channels only).');
         return;
@@ -1690,6 +1843,8 @@ async function saveSettings() {
         ...collectList('auth_channels'),
         ...collectList('global_search_channels'),
         ...collectList('manual_channels'),
+        ...collectList('channel_catalog_user_channels'),
+        ...collectList('channel_catalog_channels'),
     ];
     const acEl = document.getElementById('announcement_channel');
     const scEl = document.getElementById('skip_channel');
@@ -1763,6 +1918,10 @@ async function saveSettings() {
         global_search:                 document.getElementById('global_search').checked,
         global_search_channels:        collectList('global_search_channels'),
         manual_channels:               collectList('manual_channels'),
+        channel_catalogs:              document.getElementById('channel_catalogs').checked,
+        channel_catalog_title_streams: document.getElementById('channel_catalog_title_streams').checked,
+        channel_catalog_user_channels: collectList('channel_catalog_user_channels'),
+        channel_catalog_channels:      collectList('channel_catalog_channels'),
         announce_new_content:          document.getElementById('announce_new_content').checked,
         announcement_channel:          (function(){const el=document.getElementById('announcement_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         skip_channel:                  (function(){const el=document.getElementById('skip_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
@@ -1926,6 +2085,12 @@ function renderSettings(s) {
     rebuildSimpleList('helper_tokens_items', s.helper_tokens, 'text');
     rebuildSimpleList('global_search_channels_items', s.global_search_channels, 'text', titles);
     rebuildSimpleList('manual_channels_items', s.manual_channels, 'text', titles);
+    rebuildSimpleList('channel_catalog_user_channels_items', s.channel_catalog_user_channels, 'text', titles);
+    rebuildSimpleList('channel_catalog_channels_items', s.channel_catalog_channels, 'text', titles);
+    const ccEl = document.getElementById('channel_catalogs');
+    if (ccEl) { ccEl.checked = !!s.channel_catalogs; toggleChannelCatalogFields(); }
+    const ctEl = document.getElementById('channel_catalog_title_streams');
+    if (ctEl) ctEl.checked = s.channel_catalog_title_streams !== false;
 
     const ac = document.getElementById('announcement_channel');
     if (ac) {
@@ -1954,7 +2119,7 @@ function rebuildSimpleList(containerId, values, inputType, titles) {
     const container = document.getElementById(containerId);
     if (!container) return;
     const listKey = containerId.replace('_items', '');
-    const channelLists = ['global_search_channels', 'manual_channels'];
+    const channelLists = ['global_search_channels', 'manual_channels', 'channel_catalog_user_channels', 'channel_catalog_channels'];
     titles = titles || {};
 
     container.innerHTML = '';

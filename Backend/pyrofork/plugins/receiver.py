@@ -8,6 +8,7 @@ from pyrogram.types import Message
 
 import Backend
 from Backend import db
+from Backend.helper import channel_index
 from Backend.helper.announcer import announce_new_media
 from Backend.helper.auto_catalog import start_single_media_catalog_sync
 from Backend.helper.encrypt import encode_string
@@ -208,6 +209,9 @@ async def file_receive_handler(client: Client, message: Message):
     if is_skip_channel(message):
         return
 
+    #----- Channel catalogs: keep a raw copy of every video, matched or not
+    create_task(channel_index.record_message(message, "bot"))
+
     session = Backend.MANUAL_SESSION
     is_manual = _is_manual_channel(message.chat.id)
 
@@ -274,6 +278,7 @@ def _override_matches_indexed(override_id: str, imdb_id, tmdb_id) -> bool:
 #----- Edited file: same title (or no id) renames it, another title's id re-indexes it
 @Client.on_edited_message(filters.channel & (filters.document | filters.video))
 async def file_edited_handler(client: Client, message: Message):
+    create_task(channel_index.record_message(message, "bot"))
     if str(message.chat.id) not in SettingsManager.current().auth_channels:
         return
     try:
@@ -315,6 +320,10 @@ async def file_deleted_handler(client: Client, messages: list[Message]):
         for message in messages:
             if not message.chat:
                 continue
+            try:
+                await channel_index.remove_messages(message.chat.id, [message.id])
+            except Exception as ex:
+                LOGGER.warning(f"[ChannelIndex] could not remove deleted message {message.id}: {ex}")
             if not (str(message.chat.id) in SettingsManager.current().auth_channels or _is_manual_channel(message.chat.id)):
                 continue
             channel = str(message.chat.id).replace("-100", "")

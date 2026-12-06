@@ -20,7 +20,9 @@ from Backend.helper.bounded import BoundedDict
 from Backend.config import Telegram
 from Backend.helper.analytics import client_ip_from, record_client
 from Backend.fastapi.security.tokens import verify_token
-from Backend.helper import own_bots
+from Backend.helper import channel_index, own_bots
+from Backend.helper.encrypt import decode_string, encode_string
+from Backend.helper.pyro import get_readable_file_size
 from Backend.helper.cf_stream import cf_enabled, cf_stream_url
 from Backend.fastapi.themes import get_theme, theme_key
 from Backend.helper.fanart import fanart_artwork
@@ -758,6 +760,11 @@ async def get_manifest(token: str, token_data: dict = Depends(verify_token)):
                     })
         except Exception:
             pass
+
+        try:
+            catalogs.extend(await _channel_catalog_entries())
+        except Exception as e:
+            LOGGER.warning(f"[ChannelIndex] manifest catalogs failed: {e}")
 
         try:
             order = await db.get_catalog_order()
@@ -1634,6 +1641,19 @@ async def get_catalog(token: str, media_type: str, id: str, extra: Optional[str]
 
     page = (stremio_skip // PAGE_SIZE) + 1
 
+    if id == _SEARCH_ID:
+        if not channel_index.enabled() or media_type != "movie" or not search_query:
+            return {"metas": []}
+        records = await channel_index.search_all(search_query, limit=_CH_PAGE, skip=stremio_skip)
+        return {"metas": [await _record_meta(r) for r in records]}
+
+    if id.startswith(_CH_PREFIX):
+        chat_id = _ch_id_from_catalog(id)
+        if not channel_index.enabled() or chat_id is None or media_type != "movie":
+            return {"metas": []}
+        records = await channel_index.list_channel(chat_id, skip=stremio_skip, limit=_CH_PAGE, search=search_query)
+        return {"metas": [await _record_meta(r) for r in records]}
+
     try:
         if id.startswith("custom_") or id.startswith("auto_"):
             catalog_id = id.removeprefix("custom_")
@@ -1731,6 +1751,11 @@ async def get_catalog(token: str, media_type: str, id: str, extra: Optional[str]
 async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depends(verify_token)):
     if SettingsManager.current().hide_catalog:
         raise HTTPException(status_code=404, detail="Catalog disabled")
+
+    if id.startswith(_FILE_PREFIX):
+        chat_id, msg_id = _parse_file_id(id)
+        rec = await channel_index.get_record(chat_id, msg_id) if chat_id else None
+        return {"meta": await _record_meta(rec, full=True) if rec else {}}
 
     parsed = _parse_stremio_id(id)
     imdb_id = parsed["imdb_id"] if not parsed["is_kitsu"] and not parsed["is_tmdb"] else None
@@ -1925,6 +1950,226 @@ def _streams_from_global_results(token: str, global_results: list) -> list:
                                 "behaviorHints": {"bingeGroup": _binge_group(f"global-{r['quality']}", "(Cloudflare)")}})
         streams.append({"name": stream_name, "title": stream_title, "url": url, "size_bytes": size_bytes, "sort_name": sort_name,
                         "behaviorHints": {"bingeGroup": _binge_group(f"global-{r['quality']}")}})
+    return streams
+
+
+#===== Channel catalogs (gdrive-style: every file in a channel, searchable, playable) =====
+_CH_PREFIX = "tgch_"
+_FILE_PREFIX = "tgf:"
+_SEARCH_ID = "tgsearch"
+_CH_PAGE = 50
+_EXT_RE = re.compile(r"\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mpe?g)$", re.IGNORECASE)
+
+
+async def _channel_catalog_entries() -> list:
+    if not channel_index.enabled():
+        return []
+    titles = await channel_index.channel_titles()
+    entries = [{
+        "type": "movie",
+        "id": _SEARCH_ID,
+        "name": "📡 Telegram Files",
+        "extra": [{"name": "search", "isRequired": True}, {"name": "skip"}],
+        "extraSupported": ["search", "skip"],
+    }]
+    for cid in channel_index.catalog_channels():
+        entries.append({
+            "type": "movie",
+            "id": f"{_CH_PREFIX}{abs(cid)}",
+            "name": f"📡 {titles.get(str(cid)) or cid}",
+            "extra": [{"name": "skip"}],
+            "extraSupported": ["skip"],
+        })
+    return entries
+
+
+def _ch_id_from_catalog(catalog_id: str):
+    try:
+        return -int(catalog_id.removeprefix(_CH_PREFIX))
+    except ValueError:
+        return None
+
+
+async def _record_payload(rec: dict, parts: Optional[list] = None) -> Optional[str]:
+    """Stream id in the same formats the library / Global Search already stream."""
+    cid, mid = int(rec["chat_id"]), int(rec["msg_id"])
+    user = rec.get("src") == "user"
+    if rec.get("kind") == "part":
+        parts = parts if parts is not None else await channel_index.get_parts(rec)
+        if not parts:
+            return None
+        chat = cid if user else channel_index.short_chat_id(cid)
+        payload = {"parts": [{"chat_id": chat, "msg_id": int(p["msg_id"])} for p in parts]}
+    elif rec.get("kind") == "zip":
+        chat = cid if user else channel_index.short_chat_id(cid)
+        payload = {"parts": [{"chat_id": chat, "msg_id": mid}]}
+    elif user:
+        payload = {"chat_id": cid, "msg_id": mid}
+    else:
+        payload = {"chat_id": channel_index.short_chat_id(cid), "msg_id": mid}
+    if rec.get("zip"):
+        payload["zip"] = True
+    if user:
+        parsed = rec.get("parsed") or {}
+        payload.update({"global": True, "title": rec.get("name", ""),
+                        "size": get_readable_file_size(rec.get("size", 0)),
+                        "quality": parsed.get("resolution") or "HD", "source": rec.get("chat_title", "")})
+    return await encode_string(payload)
+
+
+def _record_display_name(rec: dict) -> str:
+    return _EXT_RE.sub("", rec.get("name") or "").strip() or rec.get("name") or "video"
+
+
+async def _record_meta(rec: dict, full: bool = False) -> dict:
+    base = SettingsManager.current().base_url
+    parsed = rec.get("parsed") or {}
+    poster = f"{base}/static/placeholder.svg"
+    if rec.get("has_thumb"):
+        thumb_payload = {"chat_id": channel_index.short_chat_id(int(rec["chat_id"])), "msg_id": int(rec["msg_id"])}
+        if rec.get("src") == "user":
+            thumb_payload = {"global": True, "chat_id": int(rec["chat_id"]), "msg_id": int(rec["msg_id"])}
+        poster = f"{base}/thumb/{await encode_string(thumb_payload)}"
+    total = int(rec.get("size", 0) or 0)
+    extra_note = ""
+    if rec.get("kind") == "part":
+        parts = await channel_index.get_parts(rec)
+        if parts:
+            total = sum(int(p.get("size", 0) or 0) for p in parts)
+            extra_note = f"📦 {len(parts)} parts"
+        else:
+            extra_note = "⚠️ some parts are missing"
+    elif rec.get("kind") == "zip":
+        extra_note = "📦 zip"
+    size = get_readable_file_size(total)
+    desc_bits = [rec.get("name") or "", f"💾 {size}", extra_note]
+    if parsed.get("resolution"):
+        desc_bits.append(f"🎞 {parsed['resolution']}")
+    if rec.get("chat_title"):
+        desc_bits.append(f"📡 {rec['chat_title']}")
+    meta = {
+        "id": f"{_FILE_PREFIX}{rec['chat_id']}:{rec['msg_id']}",
+        "type": "movie",
+        "name": _record_display_name(rec),
+        "poster": poster,
+        "posterShape": "landscape",
+        "description": "\n".join(b for b in desc_bits if b),
+    }
+    if parsed.get("year"):
+        meta["releaseInfo"] = str(parsed["year"])
+    if full:
+        meta["background"] = poster
+        if rec.get("duration"):
+            meta["runtime"] = f"{max(1, int(rec['duration']) // 60)} min"
+        meta["behaviorHints"] = {"defaultVideoId": meta["id"]}
+    return meta
+
+
+def _parse_file_id(id: str):
+    try:
+        _, chat, msg = id.split(":", 2)
+        return int(chat), int(msg)
+    except (ValueError, TypeError):
+        return None, None
+
+
+async def _record_streams(token: str, rec: dict) -> list:
+    settings = SettingsManager.current()
+    parsed = rec.get("parsed") or {}
+    quality = parsed.get("resolution") or "HD"
+    size_bytes = int(rec.get("size", 0) or 0)
+    filename = rec.get("name") or "video.mkv"
+    source = rec.get("chat_title") or ""
+    parts = await channel_index.get_parts(rec) if rec.get("kind") == "part" else None
+    if rec.get("kind") == "part":
+        if not parts:
+            return []
+        size_bytes = sum(int(p.get("size", 0) or 0) for p in parts)
+    size = get_readable_file_size(size_bytes)
+    enc = await _record_payload(rec, parts)
+    if not enc:
+        return []
+    is_split = bool(parts) or rec.get("kind") == "zip"
+
+    _, stream_title = format_stream_details(filename, quality, size, is_split=bool(parts))
+    stream_name = sort_name = f"📡 {quality}"
+    if source:
+        stream_title = f"{stream_title}\n📡 {source}"
+    if parts:
+        stream_title += f" · 📦 {len(parts)} {'zip parts' if rec.get('zip') else 'parts'}"
+    elif rec.get("kind") == "zip":
+        stream_title += " · 📦 zip"
+    custom = format_stream(settings, filename, size_bytes, addon_name="📡 Channel", channel=source,
+                           is_split=is_split, parts=len(parts) if parts else 0)
+    if custom:
+        stream_name, stream_title = custom
+
+    url = f"{settings.base_url}/dl/{token}/{enc}/{quote(filename)}"
+    out = []
+
+    def add(suffix: str, link: str):
+        out.append({"name": f"{stream_name} {suffix}".strip(), "title": stream_title, "url": link,
+                    "size_bytes": size_bytes, "sort_name": sort_name,
+                    "behaviorHints": {"bingeGroup": _binge_group(f"channel-{quality}", suffix), "filename": filename}})
+
+    if cf_enabled():
+        cf_url = cf_stream_url(token, enc, quote(filename))
+        if settings.cf_stream_mode == "cloudflare":
+            add("", cf_url)
+            return out
+        add("(Cloudflare)", cf_url)
+    proxy_url = build_proxy_url(url) if rec.get("src") != "user" else None
+    add("", proxy_url or url)
+    return out
+
+
+async def _channel_title_streams(token: str, media_type: str, imdb_id, kitsu_id, season_num, episode_num,
+                                 absolute_episode, media_details) -> list:
+    """Streams for any Stremio title, found by name in the channel index."""
+    title, year = None, None
+    if media_details and media_details.get("title"):
+        title, year = media_details.get("title"), media_details.get("release_year")
+    elif kitsu_id is not None:
+        title, year = await _kitsu_title_year(int(kitsu_id))
+    elif imdb_id and str(imdb_id).startswith("tt"):
+        detail = await get_detail(imdb_id=imdb_id, media_type="tvSeries" if media_type == "series" else "movie")
+        if detail:
+            title = detail.get("title")
+            year = (detail.get("releaseDetailed") or {}).get("year")
+    if not title:
+        return []
+    try:
+        year = int(str(year)[:4]) if year else None
+    except ValueError:
+        year = None
+
+    season, episode = season_num, episode_num
+    if kitsu_id is not None:
+        season, episode = None, absolute_episode if absolute_episode is not None else episode_num
+    if media_type == "movie":
+        season, episode = None, None
+
+    matches = await channel_index.find_title_matches(title, year, season, episode)
+    if not matches and season is not None and episode is not None and absolute_episode is not None:
+        matches = await channel_index.find_title_matches(title, year, None, absolute_episode)
+    if not matches:
+        return []
+
+    already = set()
+    for q in (media_details or {}).get("telegram", []) or []:
+        try:
+            d = await decode_string(q.get("id"))
+            if "chat_id" in d and "msg_id" in d:
+                already.add((channel_index.canonical_chat_id(d["chat_id"]), int(d["msg_id"])))
+        except Exception:
+            continue
+
+    streams = []
+    for rec in matches[:40]:
+        if (int(rec["chat_id"]), int(rec["msg_id"])) in already:
+            continue
+        streams.extend(await _record_streams(token, rec))
+    LOGGER.info(f"[ChannelIndex] '{title}' S{season}E{episode} -> {len(streams)} channel stream(s)")
     return streams
 
 
@@ -2144,6 +2389,12 @@ async def get_streams(
             ]
         }
 
+    if id.startswith(_FILE_PREFIX):
+        chat_id, msg_id = _parse_file_id(id)
+        rec = await channel_index.get_record(chat_id, msg_id) if chat_id else None
+        file_streams = await _record_streams(token, rec) if rec else []
+        return {"streams": file_streams or [_donation()]}
+
     try:
         parsed = _parse_stremio_id(id)
         imdb_id = parsed["imdb_id"]
@@ -2257,6 +2508,15 @@ async def get_streams(
             )
         except Exception as e:
             LOGGER.error(f"[GLOBAL SEARCH] stream search failed for {id}: {e}")
+
+    #----- Channel catalogs: also offer files whose names match this title
+    if channel_index.title_streams_enabled() and not is_combined:
+        try:
+            streams.extend(await _channel_title_streams(
+                token, media_type, imdb_id, kitsu_id, season_num, episode_num, absolute_episode, media_details,
+            ))
+        except Exception as e:
+            LOGGER.error(f"[ChannelIndex] title stream search failed for {id}: {e}")
 
     #----- Per-token quality filter (fall back to all if it would hide everything)
     config = token_data.get("config") or {}

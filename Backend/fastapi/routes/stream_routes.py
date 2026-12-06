@@ -218,13 +218,21 @@ async def thumb_handler(id: str):
     else:
         try:
             decoded = await decode_string(id)
-            chat_id = int(f"-100{decoded['chat_id']}")
+            is_global = bool(decoded.get("global"))
+            chat_id = int(decoded["chat_id"]) if is_global else int(f"-100{decoded['chat_id']}")
             msg_id = int(decoded["msg_id"])
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid thumbnail id")
-        if not multi_clients:
-            raise HTTPException(status_code=503, detail="No client available")
-        client = multi_clients[select_best_client(0)]
+        if is_global:
+            #----- Files from channels only the user session has joined (channel catalogs)
+            import Backend.pyrofork.bot as botmod
+            client = botmod.Userbot
+            if client is None:
+                raise HTTPException(status_code=503, detail="No user session available")
+        else:
+            if not multi_clients:
+                raise HTTPException(status_code=503, detail="No client available")
+            client = multi_clients[select_best_client(0)]
         try:
             message = await client.get_messages(chat_id, msg_id)
             target = get_thumb_download_target(message)

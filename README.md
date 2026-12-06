@@ -531,6 +531,18 @@ For an **exclusive** catalog you can decide whether its titles show up in **Stre
 
 ---
 
+# 🗂️ Telegram Files (Google-Drive-style search & catalogs)
+
+Turn this on in **Settings → Telegram Files (Drive-style)** to use your channels like a Google Drive addon:
+
+- **Search everything:** Stremio search gets a **📡 Telegram Files** row that searches the file names of **every playable file** in your channels, including files that never matched IMDb/TMDb (lectures, clips, odd names). Single `.zip` files and split sets (`.mkv.001`, `.zip.001`, …) show up once and play as one file.
+- **Catalog channels:** only the channels you add under **Catalog channels** are shown as their own Stremio catalog (newest first).
+- **Open any title, get matching files:** opening any movie or episode in Stremio (even one not in your library) also lists files whose names match it, tagged **📡**.
+- **Which channels are searched:** your Auth and Manual channels, your catalog channels, and any **Extra search channels**. Files stream through your bots when a bot can read the channel, otherwise through the Telegram User Session.
+- Files are kept in a separate `channel_files` collection. **Sync now** picks up anything new and **Rebuild index** re-reads everything. Turning the toggle off hides it again without touching your library.
+
+---
+
 # 📡 Special Channels
 
 All of these are configured on the **Settings** page. Your bot must be an **admin** in every channel you use. ⚠️ A channel should have **only one role** — don't use the same channel as Auth, Manual, Global Search, Announcement *and* Skip at once. (Marking an Auth channel as **Anime** is just a checkbox on that same channel, so that's perfectly fine.)
