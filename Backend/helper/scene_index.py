@@ -43,7 +43,7 @@ _resolving: set = set()
 _http: Optional[httpx.AsyncClient] = None
 
 
-# ── Settings ────────────────────────────────────────────────────────────────────────
+# ---- Settings ----
 
 def scene_channels() -> List[int]:
     return channel_index.scene_channels()
@@ -65,7 +65,7 @@ def invalidate() -> None:
     _groups_cache.update(ts=0.0, data=None)
 
 
-# ── Name parsing ────────────────────────────────────────────────────────────────────
+# ---- Name parsing ----
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:60] or "untitled"
@@ -110,7 +110,7 @@ def _cache_key(d: Dict[str, Any]) -> str:
     return f"{d['kind']}:{channel_index.normalize(d['title'])}:{d.get('year') or ''}"
 
 
-# ── TMDB ──────────────────────────────────────────────────────────────────────────
+# ---- TMDB ----
 
 def _tmdb_key() -> str:
     try:
@@ -227,7 +227,7 @@ async def season_details(tmdb_id: int, season: int) -> Dict[int, dict]:
     return {int(k): v for k, v in episodes.items()}
 
 
-# ── Grouping ─────────────────────────────────────────────────────────────────────────
+# ---- Grouping ----
 
 async def _scene_records() -> List[Dict[str, Any]]:
     coll = channel_index._coll()
