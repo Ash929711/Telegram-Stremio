@@ -211,6 +211,8 @@ async def file_receive_handler(client: Client, message: Message):
 
     #----- Channel catalogs: keep a raw copy of every video, matched or not
     create_task(channel_index.record_message(message, "bot"))
+    if channel_index.is_scene_channel(message.chat.id):
+        return  # favorite scenes live in their own catalog, never in the movie library
 
     session = Backend.MANUAL_SESSION
     is_manual = _is_manual_channel(message.chat.id)
@@ -279,6 +281,8 @@ def _override_matches_indexed(override_id: str, imdb_id, tmdb_id) -> bool:
 @Client.on_edited_message(filters.channel & (filters.document | filters.video))
 async def file_edited_handler(client: Client, message: Message):
     create_task(channel_index.record_message(message, "bot"))
+    if channel_index.is_scene_channel(message.chat.id):
+        return
     if str(message.chat.id) not in SettingsManager.current().auth_channels:
         return
     try:

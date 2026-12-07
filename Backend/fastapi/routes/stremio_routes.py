@@ -20,7 +20,7 @@ from Backend.helper.bounded import BoundedDict
 from Backend.config import Telegram
 from Backend.helper.analytics import client_ip_from, record_client
 from Backend.fastapi.security.tokens import verify_token
-from Backend.helper import channel_index, own_bots
+from Backend.helper import channel_index, own_bots, scene_index
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.pyro import get_readable_file_size
 from Backend.helper.cf_stream import cf_enabled, cf_stream_url
@@ -1647,8 +1647,22 @@ async def get_catalog(token: str, media_type: str, id: str, extra: Optional[str]
         records = await channel_index.search_all(search_query, limit=_CH_PAGE, skip=stremio_skip)
         return {"metas": [await _record_meta(r) for r in records]}
 
+    if id in (_SCENE_MOVIES, _SCENE_SHOWS):
+        want = "movie" if id == _SCENE_MOVIES else "tv"
+        if not scene_index.enabled() or media_type != ("movie" if want == "movie" else "series"):
+            return {"metas": []}
+        cards = [g for g in (await scene_index.groups()).values() if g["kind"] == want]
+        if search_query:
+            tokens = channel_index.normalize(search_query).split()
+            def hay(g):
+                return " ".join(channel_index.normalize(x) for x in [g["title"]] + [d["title"] for _, d in g["items"]])
+            cards = [g for g in cards if all(t in hay(g) for t in tokens)]
+        cards.sort(key=lambda g: (channel_index.normalize(g["title"]), g.get("year") or 0))
+        page = cards[stremio_skip:stremio_skip + _SCENE_PAGE]
+        return {"metas": [await _scene_meta(g) for g in page]}
+
     if id.startswith(_MIX_PREFIX):
-        if not channel_index.mix_enabled() or media_type != "series" or stremio_skip:
+        if not _mix_allowed(id.removeprefix(_MIX_PREFIX)) or media_type != "series" or stremio_skip:
             return {"metas": []}
         mix = await _mix_meta(id.removeprefix(_MIX_PREFIX))
         return {"metas": [mix] if mix else []}
@@ -1763,8 +1777,13 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
         rec = await channel_index.get_record(chat_id, msg_id) if chat_id else None
         return {"meta": await _record_meta(rec, full=True) if rec else {}}
 
+    if id.startswith(_SCENE_META):
+        g = await scene_index.find_group(id.removeprefix(_SCENE_META).split(":")[0]) if scene_index.enabled() else None
+        return {"meta": await _scene_meta(g, full=True) if g else {}}
+
     if id.startswith(_MIX_META):
-        mix = await _mix_meta(id.removeprefix(_MIX_META), full=True) if channel_index.mix_enabled() else None
+        key = id.removeprefix(_MIX_META)
+        mix = await _mix_meta(key, full=True) if _mix_allowed(key) else None
         return {"meta": mix or {}}
 
     parsed = _parse_stremio_id(id)
@@ -1969,6 +1988,10 @@ _FILE_PREFIX = "tgf:"
 _SEARCH_ID = "tgsearch"
 _MIX_PREFIX = "tgmix_"
 _MIX_META = "tgmix:"
+_SCENE_MOVIES = "tgscene_movies"
+_SCENE_SHOWS = "tgscene_shows"
+_SCENE_META = "tgscene:"
+_SCENE_PAGE = 100
 _CH_PAGE = 50
 _EXT_RE = re.compile(r"\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mpe?g)$", re.IGNORECASE)
 
@@ -1992,6 +2015,24 @@ async def _channel_catalog_entries() -> list:
             "extra": [{"name": "skip"}],
             "extraSupported": ["skip"],
         })
+    if scene_index.enabled():
+        name = scene_index.scene_name()
+        for cid, ctype, label in ((_SCENE_MOVIES, "movie", "Movies"), (_SCENE_SHOWS, "series", "Shows")):
+            entries.append({
+                "type": ctype,
+                "id": cid,
+                "name": f"{name} · {label}",
+                "extra": [{"name": "search", "isRequired": False}, {"name": "skip"}],
+                "extraSupported": ["search", "skip"],
+            })
+        if scene_index.mix_enabled():
+            entries.append({
+                "type": "series",
+                "id": f"{_MIX_PREFIX}scenes",
+                "name": f"🔀 {_mix_name('scenes', titles)}",
+                "extra": [{"name": "skip"}],
+                "extraSupported": ["skip"],
+            })
     if channel_index.mix_enabled():
         mix_ids = channel_index.catalog_channels()
         keys = [str(abs(c)) for c in mix_ids] + (["all"] if len(mix_ids) > 1 else [])
@@ -2007,7 +2048,13 @@ async def _channel_catalog_entries() -> list:
 
 
 #----- Shuffle playlists: a channel as one "series" whose episodes are its videos in random order
+def _mix_allowed(key: str) -> bool:
+    return scene_index.mix_enabled() if key == "scenes" else channel_index.mix_enabled()
+
+
 def _mix_chat_ids(key: str) -> list:
+    if key == "scenes":
+        return scene_index.scene_channels()
     catalogs = channel_index.catalog_channels()
     if key == "all":
         return catalogs
@@ -2019,6 +2066,8 @@ def _mix_chat_ids(key: str) -> list:
 
 
 def _mix_name(key: str, titles: dict) -> str:
+    if key == "scenes":
+        return f"{scene_index.scene_name()} · Shuffle"
     if key == "all":
         return "All Channels · Shuffle"
     cid = f"-{key}"
@@ -2074,6 +2123,78 @@ async def _mix_meta(key: str, full: bool = False) -> Optional[dict]:
             videos.append(video)
         meta["videos"] = videos
     return meta
+
+
+#----- Favorite Scenes: TMDB-matched movie / show cards built from scene channels
+async def _scene_meta(g: dict, full: bool = False) -> dict:
+    kind = "movie" if g["kind"] == "movie" else "series"
+    count = len(g["items"])
+    poster, shape = g.get("poster"), "poster"
+    if not poster:
+        first = next((r for r, _ in g["items"] if r.get("has_thumb")), None)
+        poster = (await _record_thumb(first) if first else None) or f"{SettingsManager.current().base_url}/static/placeholder.svg"
+        shape = "landscape"
+    blurb = f"⭐ {count} favourite scene{'s' if count != 1 else ''}"
+    meta = {
+        "id": f"{_SCENE_META}{g['id']}",
+        "type": kind,
+        "name": g["title"],
+        "poster": poster,
+        "posterShape": shape,
+        "background": g.get("backdrop") or poster,
+        "description": f"{g['overview']}\n\n{blurb}" if g.get("overview") else blurb,
+    }
+    if g.get("year"):
+        meta["releaseInfo"] = str(g["year"])
+    if g.get("genres"):
+        meta["genres"] = g["genres"]
+    if not full:
+        return meta
+    if kind == "movie":
+        meta["behaviorHints"] = {"defaultVideoId": meta["id"]}
+        return meta
+    videos = []
+    seasons: dict = {}
+    base = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    for i, (season, episode, n) in enumerate(scene_index.episodes_of(g)):
+        info = {}
+        if g.get("tmdb_id"):
+            if season not in seasons:
+                seasons[season] = await scene_index.season_details(g["tmdb_id"], season)
+            info = seasons[season].get(episode) or {}
+        title = info.get("name") or f"Episode {episode}"
+        if n > 1:
+            title += f" · {n} scenes"
+        released = info.get("air_date")
+        video = {
+            "id": f"{_SCENE_META}{g['id']}:{season}:{episode}",
+            "title": title,
+            "season": season,
+            "episode": episode,
+            "released": f"{released}T00:00:00.000Z" if released else (base + timedelta(days=i)).isoformat().replace("+00:00", "Z"),
+        }
+        if info.get("overview"):
+            video["overview"] = info["overview"]
+        if info.get("still"):
+            video["thumbnail"] = info["still"]
+        videos.append(video)
+    meta["videos"] = videos
+    return meta
+
+
+async def _scene_streams(token: str, g: dict, season=None, episode=None) -> list:
+    clips = scene_index.clips_for(g, season, episode)
+    distinct = len({n for _, _, n in clips})
+    out = []
+    for rec, d, n in clips:
+        quality = (rec.get("parsed") or {}).get("resolution") or "HD"
+        for st in await _record_streams(token, rec):
+            route = st["name"].split(")")[0].split("(")[-1] if "(" in st["name"] else ""
+            st["name"] = (f"⭐ Clip {n}" if distinct > 1 or n > 1 else "⭐ Scene") + f"\n{quality}" + (f" ({route})" if route else "")
+            st["title"] = f"🎬 {g['title']}" + (f" · S{season:02d}E{episode:02d}" if season is not None else "") + \
+                          f" · Clip {n}\n{st['title']}"
+            out.append(st)
+    return out
 
 
 def _ch_id_from_catalog(catalog_id: str):
@@ -2383,6 +2504,20 @@ async def _global_streams_for(
             LOGGER.error(f"[GLOBAL SEARCH] SxxExx fallback failed for '{expected_title}': {e}")
             global_results = []
 
+    #----- Favorite-scene channels never show up on normal title pages
+    scene_ids = set(channel_index.scene_channels())
+    if scene_ids and global_results:
+        kept = []
+        for r in global_results:
+            try:
+                d = await decode_string(r["token"])
+                cid = d.get("chat_id") or ((d.get("parts") or [{}])[0]).get("chat_id")
+            except Exception:
+                cid = None
+            if cid is not None and channel_index.canonical_chat_id(cid) in scene_ids:
+                continue
+            kept.append(r)
+        global_results = kept
     return _streams_from_global_results(token, global_results)
 
 
@@ -2481,6 +2616,18 @@ async def get_streams(
                 }
             ]
         }
+
+    if id.startswith(_SCENE_META):
+        parts = id.removeprefix(_SCENE_META).split(":")
+        g = await scene_index.find_group(parts[0]) if scene_index.enabled() else None
+        season = episode = None
+        if g and len(parts) >= 3:
+            try:
+                season, episode = int(parts[1]), int(parts[2])
+            except ValueError:
+                g = None
+        scene_streams = await _scene_streams(token, g, season, episode) if g else []
+        return {"streams": scene_streams or [_donation()]}
 
     if id.startswith(_FILE_PREFIX):
         chat_id, msg_id = _parse_file_id(id)

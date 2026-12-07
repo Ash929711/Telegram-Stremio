@@ -127,10 +127,20 @@ def extra_channels() -> List[int]:
     return _ids(_setting("channel_catalog_user_channels", []))
 
 
+def scene_channels() -> List[int]:
+    """Favorite-scene channels: shown only in the Scenes catalogs, never on normal title pages."""
+    return _ids(_setting("scene_channels", []))
+
+
+def is_scene_channel(chat_id) -> bool:
+    cid = canonical_chat_id(chat_id)
+    return cid is not None and cid in scene_channels()
+
+
 def indexed_channels() -> List[int]:
     """Every channel whose files are indexed and searchable."""
     out = library_channels()
-    for cid in catalog_channels() + extra_channels():
+    for cid in catalog_channels() + extra_channels() + scene_channels():
         if cid not in out:
             out.append(cid)
     return out
@@ -405,6 +415,9 @@ async def search_all(query: str, chat_ids: Optional[List[int]] = None, limit: in
     parts = [sf, {"hidden": {"$ne": True}}]
     if chat_ids is not None:
         parts.append({"chat_id": {"$in": chat_ids}})
+    elif scene_channels():
+        # favorite scenes stay inside their own catalogs
+        parts.append({"chat_id": {"$nin": scene_channels()}})
     cursor = coll.find({"$and": parts}, {"norm": 0}).sort("date", DESCENDING).skip(max(0, skip)).limit(limit)
     return dedupe(await cursor.to_list(length=limit))
 
@@ -754,6 +767,9 @@ async def run_forever() -> None:
         try:
             if enabled():
                 await sync_all()
+                if scene_channels():
+                    from Backend.helper import scene_index
+                    await scene_index.warm()
         except Exception as e:
             LOGGER.error(f"[ChannelIndex] periodic sync error: {e}")
         await asyncio.sleep(USER_SYNC_INTERVAL)

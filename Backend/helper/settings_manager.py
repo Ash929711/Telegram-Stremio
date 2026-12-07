@@ -69,6 +69,9 @@ _DEFAULTS: Dict[str, Any] = {
     "channel_catalog_channels": [],
     "channel_mix": True,
     "channel_mix_minutes": 180,
+    "scene_channels": [],
+    "scene_name": "My Favorite Scenes",
+    "scene_mix": True,
 }
 
 
@@ -381,7 +384,7 @@ class SettingsManager:
     @staticmethod
     def _all_channel_ids(data: dict) -> set:
         ids = set()
-        for key in ("auth_channels", "global_search_channels", "manual_channels", "anime_channels", "channel_catalog_user_channels", "channel_catalog_channels"):
+        for key in ("auth_channels", "global_search_channels", "manual_channels", "anime_channels", "channel_catalog_user_channels", "channel_catalog_channels", "scene_channels"):
             for c in (data.get(key) or []):
                 c = str(c).strip()
                 if c:
@@ -534,11 +537,13 @@ class SettingsManager:
             results["global_search"] = "enabled" if new.get("global_search") else "disabled"
 
         #----- Channel catalogs: (re)index when turned on or the channel set changes
-        cc_keys = ("channel_catalogs", "channel_catalog_user_channels", "channel_catalog_channels", "auth_channels", "manual_channels")
+        cc_keys = ("channel_catalogs", "channel_catalog_user_channels", "channel_catalog_channels", "scene_channels", "auth_channels", "manual_channels")
         if new.get("channel_catalogs") and any(old.get(k) != new.get(k) for k in cc_keys):
             try:
                 from Backend.helper import channel_index
                 channel_index.schedule_sync()
+                from Backend.helper import scene_index
+                scene_index.invalidate()
                 results["channel_catalogs"] = "indexing channels in the background"
             except Exception as exc:
                 LOGGER.error(f"SettingsManager reinit channel_catalogs: {exc}")

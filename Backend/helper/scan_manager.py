@@ -443,6 +443,9 @@ class ScanManager:
             await channel_index.record_message(message, "bot")
         except Exception as e:
             LOGGER.warning(f"[ScanManager] channel index record failed for msg {message.id}: {e}")
+        if channel_index.is_scene_channel(message.chat.id):
+            s["counters"]["skipped_meta"] += 1
+            return  # favorite scenes never become library titles
 
         #----- Subtitle files: match to a title and store, don't treat as media
         sub_name = message.document.file_name if message.document else ""
