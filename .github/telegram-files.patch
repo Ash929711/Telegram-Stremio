@@ -1,0 +1,425 @@
+diff --git a/Backend/fastapi/routes/api_routes.py b/Backend/fastapi/routes/api_routes.py
+index 229e4df..1802b83 100644
+--- a/Backend/fastapi/routes/api_routes.py
++++ b/Backend/fastapi/routes/api_routes.py
+@@ -1809,10 +1809,10 @@ async def update_settings_api(payload: dict) -> dict:
+ 
+     #----- Type coercion and validation
+-    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "subscription", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster", "channel_catalogs", "channel_catalog_title_streams", "channel_mix"}
++    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "subscription", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster", "channel_catalogs", "channel_catalog_title_streams", "channel_mix", "scene_mix"}
+     for key in bool_keys:
+         if key in payload:
+             payload[key] = bool(payload[key])
+ 
+-    list_str_keys = {"auth_channels", "multi_tokens", "helper_tokens", "extra_databases", "global_search_channels", "anime_channels", "manual_channels", "channel_catalog_user_channels", "channel_catalog_channels"}
++    list_str_keys = {"auth_channels", "multi_tokens", "helper_tokens", "extra_databases", "global_search_channels", "anime_channels", "manual_channels", "channel_catalog_user_channels", "channel_catalog_channels", "scene_channels"}
+     for key in list_str_keys:
+         if key in payload:
+diff --git a/Backend/fastapi/routes/stremio_routes.py b/Backend/fastapi/routes/stremio_routes.py
+index fa55dae..5c15794 100644
+--- a/Backend/fastapi/routes/stremio_routes.py
++++ b/Backend/fastapi/routes/stremio_routes.py
+@@ -21,5 +21,5 @@ from Backend.config import Telegram
+ from Backend.helper.analytics import client_ip_from, record_client
+ from Backend.fastapi.security.tokens import verify_token
+-from Backend.helper import channel_index, own_bots
++from Backend.helper import channel_index, own_bots, scene_index
+ from Backend.helper.encrypt import decode_string, encode_string
+ from Backend.helper.pyro import get_readable_file_size
+@@ -1648,6 +1648,20 @@ async def get_catalog(token: str, media_type: str, id: str, extra: Optional[str]
+         return {"metas": [await _record_meta(r) for r in records]}
+ 
++    if id in (_SCENE_MOVIES, _SCENE_SHOWS):
++        want = "movie" if id == _SCENE_MOVIES else "tv"
++        if not scene_index.enabled() or media_type != ("movie" if want == "movie" else "series"):
++            return {"metas": []}
++        cards = [g for g in (await scene_index.groups()).values() if g["kind"] == want]
++        if search_query:
++            tokens = channel_index.normalize(search_query).split()
++            def hay(g):
++                return " ".join(channel_index.normalize(x) for x in [g["title"]] + [d["title"] for _, d in g["items"]])
++            cards = [g for g in cards if all(t in hay(g) for t in tokens)]
++        cards.sort(key=lambda g: (channel_index.normalize(g["title"]), g.get("year") or 0))
++        page = cards[stremio_skip:stremio_skip + _SCENE_PAGE]
++        return {"metas": [await _scene_meta(g) for g in page]}
++
+     if id.startswith(_MIX_PREFIX):
+-        if not channel_index.mix_enabled() or media_type != "series" or stremio_skip:
++        if not _mix_allowed(id.removeprefix(_MIX_PREFIX)) or media_type != "series" or stremio_skip:
+             return {"metas": []}
+         mix = await _mix_meta(id.removeprefix(_MIX_PREFIX))
+@@ -1764,6 +1778,11 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
+         return {"meta": await _record_meta(rec, full=True) if rec else {}}
+ 
++    if id.startswith(_SCENE_META):
++        g = await scene_index.find_group(id.removeprefix(_SCENE_META).split(":")[0]) if scene_index.enabled() else None
++        return {"meta": await _scene_meta(g, full=True) if g else {}}
++
+     if id.startswith(_MIX_META):
+-        mix = await _mix_meta(id.removeprefix(_MIX_META), full=True) if channel_index.mix_enabled() else None
++        key = id.removeprefix(_MIX_META)
++        mix = await _mix_meta(key, full=True) if _mix_allowed(key) else None
+         return {"meta": mix or {}}
+ 
+@@ -1970,4 +1989,8 @@ _SEARCH_ID = "tgsearch"
+ _MIX_PREFIX = "tgmix_"
+ _MIX_META = "tgmix:"
++_SCENE_MOVIES = "tgscene_movies"
++_SCENE_SHOWS = "tgscene_shows"
++_SCENE_META = "tgscene:"
++_SCENE_PAGE = 100
+ _CH_PAGE = 50
+ _EXT_RE = re.compile(r"\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mpe?g)$", re.IGNORECASE)
+@@ -1993,4 +2016,22 @@ async def _channel_catalog_entries() -> list:
+             "extraSupported": ["skip"],
+         })
++    if scene_index.enabled():
++        name = scene_index.scene_name()
++        for cid, ctype, label in ((_SCENE_MOVIES, "movie", "Movies"), (_SCENE_SHOWS, "series", "Shows")):
++            entries.append({
++                "type": ctype,
++                "id": cid,
++                "name": f"{name} · {label}",
++                "extra": [{"name": "search", "isRequired": False}, {"name": "skip"}],
++                "extraSupported": ["search", "skip"],
++            })
++        if scene_index.mix_enabled():
++            entries.append({
++                "type": "series",
++                "id": f"{_MIX_PREFIX}scenes",
++                "name": f"🔀 {_mix_name('scenes', titles)}",
++                "extra": [{"name": "skip"}],
++                "extraSupported": ["skip"],
++            })
+     if channel_index.mix_enabled():
+         mix_ids = channel_index.catalog_channels()
+@@ -2008,5 +2049,11 @@ async def _channel_catalog_entries() -> list:
+ 
+ #----- Shuffle playlists: a channel as one "series" whose episodes are its videos in random order
++def _mix_allowed(key: str) -> bool:
++    return scene_index.mix_enabled() if key == "scenes" else channel_index.mix_enabled()
++
++
+ def _mix_chat_ids(key: str) -> list:
++    if key == "scenes":
++        return scene_index.scene_channels()
+     catalogs = channel_index.catalog_channels()
+     if key == "all":
+@@ -2020,4 +2067,6 @@ def _mix_chat_ids(key: str) -> list:
+ 
+ def _mix_name(key: str, titles: dict) -> str:
++    if key == "scenes":
++        return f"{scene_index.scene_name()} · Shuffle"
+     if key == "all":
+         return "All Channels · Shuffle"
+@@ -2077,4 +2126,76 @@ async def _mix_meta(key: str, full: bool = False) -> Optional[dict]:
+ 
+ 
++#----- Favorite Scenes: TMDB-matched movie / show cards built from scene channels
++async def _scene_meta(g: dict, full: bool = False) -> dict:
++    kind = "movie" if g["kind"] == "movie" else "series"
++    count = len(g["items"])
++    poster, shape = g.get("poster"), "poster"
++    if not poster:
++        first = next((r for r, _ in g["items"] if r.get("has_thumb")), None)
++        poster = (await _record_thumb(first) if first else None) or f"{SettingsManager.current().base_url}/static/placeholder.svg"
++        shape = "landscape"
++    blurb = f"⭐ {count} favourite scene{'s' if count != 1 else ''}"
++    meta = {
++        "id": f"{_SCENE_META}{g['id']}",
++        "type": kind,
++        "name": g["title"],
++        "poster": poster,
++        "posterShape": shape,
++        "background": g.get("backdrop") or poster,
++        "description": f"{g['overview']}\n\n{blurb}" if g.get("overview") else blurb,
++    }
++    if g.get("year"):
++        meta["releaseInfo"] = str(g["year"])
++    if g.get("genres"):
++        meta["genres"] = g["genres"]
++    if not full:
++        return meta
++    if kind == "movie":
++        meta["behaviorHints"] = {"defaultVideoId": meta["id"]}
++        return meta
++    videos = []
++    seasons: dict = {}
++    base = datetime(2000, 1, 1, tzinfo=timezone.utc)
++    for i, (season, episode, n) in enumerate(scene_index.episodes_of(g)):
++        info = {}
++        if g.get("tmdb_id"):
++            if season not in seasons:
++                seasons[season] = await scene_index.season_details(g["tmdb_id"], season)
++            info = seasons[season].get(episode) or {}
++        title = info.get("name") or f"Episode {episode}"
++        if n > 1:
++            title += f" · {n} scenes"
++        released = info.get("air_date")
++        video = {
++            "id": f"{_SCENE_META}{g['id']}:{season}:{episode}",
++            "title": title,
++            "season": season,
++            "episode": episode,
++            "released": f"{released}T00:00:00.000Z" if released else (base + timedelta(days=i)).isoformat().replace("+00:00", "Z"),
++        }
++        if info.get("overview"):
++            video["overview"] = info["overview"]
++        if info.get("still"):
++            video["thumbnail"] = info["still"]
++        videos.append(video)
++    meta["videos"] = videos
++    return meta
++
++
++async def _scene_streams(token: str, g: dict, season=None, episode=None) -> list:
++    clips = scene_index.clips_for(g, season, episode)
++    distinct = len({n for _, _, n in clips})
++    out = []
++    for rec, d, n in clips:
++        quality = (rec.get("parsed") or {}).get("resolution") or "HD"
++        for st in await _record_streams(token, rec):
++            route = st["name"].split(")")[0].split("(")[-1] if "(" in st["name"] else ""
++            st["name"] = (f"⭐ Clip {n}" if distinct > 1 or n > 1 else "⭐ Scene") + f"\n{quality}" + (f" ({route})" if route else "")
++            st["title"] = f"🎬 {g['title']}" + (f" · S{season:02d}E{episode:02d}" if season is not None else "") + \
++                          f" · Clip {n}\n{st['title']}"
++            out.append(st)
++    return out
++
++
+ def _ch_id_from_catalog(catalog_id: str):
+     try:
+@@ -2384,4 +2505,18 @@ async def _global_streams_for(
+             global_results = []
+ 
++    #----- Favorite-scene channels never show up on normal title pages
++    scene_ids = set(channel_index.scene_channels())
++    if scene_ids and global_results:
++        kept = []
++        for r in global_results:
++            try:
++                d = await decode_string(r["token"])
++                cid = d.get("chat_id") or ((d.get("parts") or [{}])[0]).get("chat_id")
++            except Exception:
++                cid = None
++            if cid is not None and channel_index.canonical_chat_id(cid) in scene_ids:
++                continue
++            kept.append(r)
++        global_results = kept
+     return _streams_from_global_results(token, global_results)
+ 
+@@ -2483,4 +2618,16 @@ async def get_streams(
+         }
+ 
++    if id.startswith(_SCENE_META):
++        parts = id.removeprefix(_SCENE_META).split(":")
++        g = await scene_index.find_group(parts[0]) if scene_index.enabled() else None
++        season = episode = None
++        if g and len(parts) >= 3:
++            try:
++                season, episode = int(parts[1]), int(parts[2])
++            except ValueError:
++                g = None
++        scene_streams = await _scene_streams(token, g, season, episode) if g else []
++        return {"streams": scene_streams or [_donation()]}
++
+     if id.startswith(_FILE_PREFIX):
+         chat_id, msg_id = _parse_file_id(id)
+diff --git a/Backend/fastapi/templates/settings.html b/Backend/fastapi/templates/settings.html
+index 7fc4e39..ad0f9f5 100644
+--- a/Backend/fastapi/templates/settings.html
++++ b/Backend/fastapi/templates/settings.html
+@@ -1030,4 +1030,53 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
+         <hr class="divider">
+ 
++        <label class="s-label">
++            ⭐ FAVORITE SCENES CHANNELS
++            <span style="font-weight:400;text-transform:none;letter-spacing:0">
++                — clips grouped into movie &amp; show cards with TMDB posters.
++            </span>
++        </label>
++        <p style="font-size:0.78rem;color:var(--text-sec);margin-bottom:0.75rem">
++            <i class="fa-solid fa-circle-info"></i>
++            Files with <code>S01E02</code> become show episodes, the rest are matched to movies by title + year.
++            <code>clip 1</code>, <code>clip 2</code>… label the scenes (otherwise upload order), and every quality of the
++            same title shares one card. Add <code>{{ '{tmdb-12345}' }}</code> to a file name or caption to force an exact
++            TMDB match. Scenes stay out of your movie library and off normal movie pages.
++        </p>
++        <div class="multi-list-items" id="scene_channels_items">
++            {% for ch in settings.scene_channels or [] %}
++            {% set t = (settings.channel_titles or {}).get(ch|string, ch|string) %}
++            <div class="multi-item">
++                <span class="channel-chip" data-list="scene_channels" data-id="{{ ch }}" title="{{ ch }}">{{ t }}</span>
++                <button class="remove-btn" onclick="removeItem(this)" title="Remove">
++                    <i class="fa-solid fa-xmark"></i>
++                </button>
++            </div>
++            {% endfor %}
++        </div>
++        <div class="add-row">
++            <input type="text" id="scene_channels_new" class="s-input"
++                   placeholder="-100xxxxxxxxxx (channels only)"
++                   onkeydown="if(event.key==='Enter'){event.preventDefault();addItem('scene_channels')}">
++            <button class="add-btn" onclick="addItem('scene_channels')">+ Add Channel</button>
++        </div>
++        <div style="display:flex;align-items:center;gap:0.6rem;margin-top:0.75rem;font-size:0.82rem;color:var(--text-sec)">
++            <span>Catalog name</span>
++            <input type="text" id="scene_name" class="s-input" style="max-width:16rem"
++                   value="{{ settings.scene_name or 'My Favorite Scenes' }}">
++        </div>
++        <label class="toggle-wrap" style="margin-top:0.75rem">
++            <input type="checkbox" class="toggle-input" id="scene_mix"
++                {% if settings.scene_mix is not defined or settings.scene_mix %}checked{% endif %}>
++            <span class="toggle-track"></span>
++            <span class="toggle-label">
++                <strong>🔀 Scenes shuffle marathon</strong>
++                <span style="color:var(--text-sec);font-size:0.8rem;display:block">
++                    A "🔀 &lt;name&gt; · Shuffle" row: every scene in random order, autoplaying back to back.
++                </span>
++            </span>
++        </label>
++
++        <hr class="divider">
++
+         <label class="s-label">INDEX STATUS</label>
+         <div id="cc-status" style="font-size:0.82rem;color:var(--text-sec)">Loading…</div>
+@@ -1743,5 +1792,5 @@ function addItem(listKey) {
+     if (!value) return;
+ 
+-    const channelLists = ['auth_channels', 'global_search_channels', 'manual_channels', 'channel_catalog_user_channels', 'channel_catalog_channels'];
++    const channelLists = ['auth_channels', 'global_search_channels', 'manual_channels', 'channel_catalog_user_channels', 'channel_catalog_channels', 'scene_channels'];
+     if (channelLists.includes(listKey) && !isValidChannelId(value)) {
+         alert('Only channel IDs in -100xxxxxxxxxx format are accepted (channels only).');
+@@ -1866,4 +1915,5 @@ async function saveSettings() {
+         ...collectList('channel_catalog_user_channels'),
+         ...collectList('channel_catalog_channels'),
++        ...collectList('scene_channels'),
+     ];
+     const acEl = document.getElementById('announcement_channel');
+@@ -1945,4 +1995,7 @@ async function saveSettings() {
+         channel_mix:                   document.getElementById('channel_mix').checked,
+         channel_mix_minutes:           Math.max(5, parseInt(document.getElementById('channel_mix_minutes').value, 10) || 180),
++        scene_channels:                collectList('scene_channels'),
++        scene_name:                    (document.getElementById('scene_name').value || '').trim() || 'My Favorite Scenes',
++        scene_mix:                     document.getElementById('scene_mix').checked,
+         announce_new_content:          document.getElementById('announce_new_content').checked,
+         announcement_channel:          (function(){const el=document.getElementById('announcement_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
+@@ -2118,4 +2171,9 @@ function renderSettings(s) {
+     const cmmEl = document.getElementById('channel_mix_minutes');
+     if (cmmEl) cmmEl.value = s.channel_mix_minutes || 180;
++    rebuildSimpleList('scene_channels_items', s.scene_channels, 'text', titles);
++    const snEl = document.getElementById('scene_name');
++    if (snEl) snEl.value = s.scene_name || 'My Favorite Scenes';
++    const smEl = document.getElementById('scene_mix');
++    if (smEl) smEl.checked = s.scene_mix !== false;
+ 
+     const ac = document.getElementById('announcement_channel');
+@@ -2146,5 +2204,5 @@ function rebuildSimpleList(containerId, values, inputType, titles) {
+     if (!container) return;
+     const listKey = containerId.replace('_items', '');
+-    const channelLists = ['global_search_channels', 'manual_channels', 'channel_catalog_user_channels', 'channel_catalog_channels'];
++    const channelLists = ['global_search_channels', 'manual_channels', 'channel_catalog_user_channels', 'channel_catalog_channels', 'scene_channels'];
+     titles = titles || {};
+ 
+diff --git a/Backend/helper/channel_index.py b/Backend/helper/channel_index.py
+index c83ed22..6177546 100644
+--- a/Backend/helper/channel_index.py
++++ b/Backend/helper/channel_index.py
+@@ -128,8 +128,18 @@ def extra_channels() -> List[int]:
+ 
+ 
++def scene_channels() -> List[int]:
++    """Favorite-scene channels: shown only in the Scenes catalogs, never on normal title pages."""
++    return _ids(_setting("scene_channels", []))
++
++
++def is_scene_channel(chat_id) -> bool:
++    cid = canonical_chat_id(chat_id)
++    return cid is not None and cid in scene_channels()
++
++
+ def indexed_channels() -> List[int]:
+     """Every channel whose files are indexed and searchable."""
+     out = library_channels()
+-    for cid in catalog_channels() + extra_channels():
++    for cid in catalog_channels() + extra_channels() + scene_channels():
+         if cid not in out:
+             out.append(cid)
+@@ -406,4 +416,7 @@ async def search_all(query: str, chat_ids: Optional[List[int]] = None, limit: in
+     if chat_ids is not None:
+         parts.append({"chat_id": {"$in": chat_ids}})
++    elif scene_channels():
++        # favorite scenes stay inside their own catalogs
++        parts.append({"chat_id": {"$nin": scene_channels()}})
+     cursor = coll.find({"$and": parts}, {"norm": 0}).sort("date", DESCENDING).skip(max(0, skip)).limit(limit)
+     return dedupe(await cursor.to_list(length=limit))
+@@ -755,4 +768,7 @@ async def run_forever() -> None:
+             if enabled():
+                 await sync_all()
++                if scene_channels():
++                    from Backend.helper import scene_index
++                    await scene_index.warm()
+         except Exception as e:
+             LOGGER.error(f"[ChannelIndex] periodic sync error: {e}")
+diff --git a/Backend/helper/scan_manager.py b/Backend/helper/scan_manager.py
+index 0c76085..f3f1b69 100644
+--- a/Backend/helper/scan_manager.py
++++ b/Backend/helper/scan_manager.py
+@@ -444,4 +444,7 @@ class ScanManager:
+         except Exception as e:
+             LOGGER.warning(f"[ScanManager] channel index record failed for msg {message.id}: {e}")
++        if channel_index.is_scene_channel(message.chat.id):
++            s["counters"]["skipped_meta"] += 1
++            return  # favorite scenes never become library titles
+ 
+         #----- Subtitle files: match to a title and store, don't treat as media
+diff --git a/Backend/helper/settings_manager.py b/Backend/helper/settings_manager.py
+index 82b949e..4c97320 100644
+--- a/Backend/helper/settings_manager.py
++++ b/Backend/helper/settings_manager.py
+@@ -70,4 +70,7 @@ _DEFAULTS: Dict[str, Any] = {
+     "channel_mix": True,
+     "channel_mix_minutes": 180,
++    "scene_channels": [],
++    "scene_name": "My Favorite Scenes",
++    "scene_mix": True,
+ }
+ 
+@@ -382,5 +385,5 @@ class SettingsManager:
+     def _all_channel_ids(data: dict) -> set:
+         ids = set()
+-        for key in ("auth_channels", "global_search_channels", "manual_channels", "anime_channels", "channel_catalog_user_channels", "channel_catalog_channels"):
++        for key in ("auth_channels", "global_search_channels", "manual_channels", "anime_channels", "channel_catalog_user_channels", "channel_catalog_channels", "scene_channels"):
+             for c in (data.get(key) or []):
+                 c = str(c).strip()
+@@ -535,9 +538,11 @@ class SettingsManager:
+ 
+         #----- Channel catalogs: (re)index when turned on or the channel set changes
+-        cc_keys = ("channel_catalogs", "channel_catalog_user_channels", "channel_catalog_channels", "auth_channels", "manual_channels")
++        cc_keys = ("channel_catalogs", "channel_catalog_user_channels", "channel_catalog_channels", "scene_channels", "auth_channels", "manual_channels")
+         if new.get("channel_catalogs") and any(old.get(k) != new.get(k) for k in cc_keys):
+             try:
+                 from Backend.helper import channel_index
+                 channel_index.schedule_sync()
++                from Backend.helper import scene_index
++                scene_index.invalidate()
+                 results["channel_catalogs"] = "indexing channels in the background"
+             except Exception as exc:
+diff --git a/Backend/pyrofork/plugins/receiver.py b/Backend/pyrofork/plugins/receiver.py
+index 50e6bbf..de70984 100644
+--- a/Backend/pyrofork/plugins/receiver.py
++++ b/Backend/pyrofork/plugins/receiver.py
+@@ -212,4 +212,6 @@ async def file_receive_handler(client: Client, message: Message):
+     #----- Channel catalogs: keep a raw copy of every video, matched or not
+     create_task(channel_index.record_message(message, "bot"))
++    if channel_index.is_scene_channel(message.chat.id):
++        return  # favorite scenes live in their own catalog, never in the movie library
+ 
+     session = Backend.MANUAL_SESSION
+@@ -280,4 +282,6 @@ def _override_matches_indexed(override_id: str, imdb_id, tmdb_id) -> bool:
+ async def file_edited_handler(client: Client, message: Message):
+     create_task(channel_index.record_message(message, "bot"))
++    if channel_index.is_scene_channel(message.chat.id):
++        return
+     if str(message.chat.id) not in SettingsManager.current().auth_channels:
+         return
