@@ -263,6 +263,7 @@ def build_record(message, chat_id: int, source: str, chat_title: str = "") -> Op
         "chat_title": chat_title,
         "kind": info["kind"],
         "zip": bool(info["zip"]),
+        "fuid": getattr(media, "file_unique_id", None) or "",
         "hidden": False,
         "norm": normalize(f"{display} {caption_name}"),
         "parsed": parsed,
@@ -405,7 +406,7 @@ async def search_all(query: str, chat_ids: Optional[List[int]] = None, limit: in
     if chat_ids is not None:
         parts.append({"chat_id": {"$in": chat_ids}})
     cursor = coll.find({"$and": parts}, {"norm": 0}).sort("date", DESCENDING).skip(max(0, skip)).limit(limit)
-    return await cursor.to_list(length=limit)
+    return dedupe(await cursor.to_list(length=limit))
 
 
 async def get_parts(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -424,6 +425,28 @@ async def get_parts(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     return ordered
 
 
+def dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop repeat posts of the exact same file, keeping the first (newest) one.
+
+    Same file = Telegram's file fingerprint (file_unique_id, identical when a file
+    is forwarded or re-posted) matches, or both the name and the exact byte size
+    match. Different files that merely share a name are kept.
+    """
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        keys = []
+        if r.get("fuid"):
+            keys.append(f"u:{r['fuid']}")
+        if r.get("size"):
+            keys.append(f"s:{int(r['size'])}:{normalize(r.get('name') or '')}")
+        if any(k in seen for k in keys):
+            continue
+        seen.update(keys)
+        out.append(r)
+    return out
+
+
 async def mix_records(chat_ids: List[int], limit: int = MIX_LIMIT) -> List[Dict[str, Any]]:
     """Playable files of these channels in a shuffled order.
 
@@ -438,6 +461,7 @@ async def mix_records(chat_ids: List[int], limit: int = MIX_LIMIT) -> List[Dict[
         {"chat_id": {"$in": [int(c) for c in chat_ids]}, "hidden": {"$ne": True}},
         {"norm": 0, "caption": 0},
     ).sort([("date", DESCENDING), ("msg_id", DESCENDING)]).limit(limit).to_list(length=limit)
+    rows = dedupe(rows)
     window = int(time.time() // (mix_minutes() * 60))
     rnd = random.Random(f"{','.join(str(c) for c in sorted(chat_ids))}:{window}")
     rnd.shuffle(rows)
