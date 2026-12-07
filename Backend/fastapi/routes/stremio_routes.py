@@ -1647,6 +1647,12 @@ async def get_catalog(token: str, media_type: str, id: str, extra: Optional[str]
         records = await channel_index.search_all(search_query, limit=_CH_PAGE, skip=stremio_skip)
         return {"metas": [await _record_meta(r) for r in records]}
 
+    if id.startswith(_MIX_PREFIX):
+        if not channel_index.mix_enabled() or media_type != "series" or stremio_skip:
+            return {"metas": []}
+        mix = await _mix_meta(id.removeprefix(_MIX_PREFIX))
+        return {"metas": [mix] if mix else []}
+
     if id.startswith(_CH_PREFIX):
         chat_id = _ch_id_from_catalog(id)
         if not channel_index.enabled() or chat_id is None or media_type != "movie":
@@ -1756,6 +1762,10 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
         chat_id, msg_id = _parse_file_id(id)
         rec = await channel_index.get_record(chat_id, msg_id) if chat_id else None
         return {"meta": await _record_meta(rec, full=True) if rec else {}}
+
+    if id.startswith(_MIX_META):
+        mix = await _mix_meta(id.removeprefix(_MIX_META), full=True) if channel_index.mix_enabled() else None
+        return {"meta": mix or {}}
 
     parsed = _parse_stremio_id(id)
     imdb_id = parsed["imdb_id"] if not parsed["is_kitsu"] and not parsed["is_tmdb"] else None
@@ -1957,6 +1967,8 @@ def _streams_from_global_results(token: str, global_results: list) -> list:
 _CH_PREFIX = "tgch_"
 _FILE_PREFIX = "tgf:"
 _SEARCH_ID = "tgsearch"
+_MIX_PREFIX = "tgmix_"
+_MIX_META = "tgmix:"
 _CH_PAGE = 50
 _EXT_RE = re.compile(r"\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mpe?g)$", re.IGNORECASE)
 
@@ -1980,7 +1992,88 @@ async def _channel_catalog_entries() -> list:
             "extra": [{"name": "skip"}],
             "extraSupported": ["skip"],
         })
+    if channel_index.mix_enabled():
+        mix_ids = channel_index.catalog_channels()
+        keys = [str(abs(c)) for c in mix_ids] + (["all"] if len(mix_ids) > 1 else [])
+        for key in keys:
+            entries.append({
+                "type": "series",
+                "id": f"{_MIX_PREFIX}{key}",
+                "name": f"🔀 {_mix_name(key, titles)}",
+                "extra": [{"name": "skip"}],
+                "extraSupported": ["skip"],
+            })
     return entries
+
+
+#----- Shuffle playlists: a channel as one "series" whose episodes are its videos in random order
+def _mix_chat_ids(key: str) -> list:
+    catalogs = channel_index.catalog_channels()
+    if key == "all":
+        return catalogs
+    try:
+        cid = -int(key)
+    except ValueError:
+        return []
+    return [cid] if cid in catalogs else []
+
+
+def _mix_name(key: str, titles: dict) -> str:
+    if key == "all":
+        return "All Channels · Shuffle"
+    cid = f"-{key}"
+    return f"{titles.get(cid) or cid} · Shuffle"
+
+
+async def _record_thumb(rec: dict) -> Optional[str]:
+    if not rec.get("has_thumb"):
+        return None
+    payload = {"chat_id": channel_index.short_chat_id(int(rec["chat_id"])), "msg_id": int(rec["msg_id"])}
+    if rec.get("src") == "user":
+        payload = {"global": True, "chat_id": int(rec["chat_id"]), "msg_id": int(rec["msg_id"])}
+    return f"{SettingsManager.current().base_url}/thumb/{await encode_string(payload)}"
+
+
+async def _mix_meta(key: str, full: bool = False) -> Optional[dict]:
+    chat_ids = _mix_chat_ids(key)
+    if not chat_ids:
+        return None
+    records = await channel_index.mix_records(chat_ids)
+    if not records:
+        return None
+    titles = await channel_index.channel_titles()
+    cover = next((r for r in records if r.get("has_thumb")), None)
+    poster = (await _record_thumb(cover) if cover else None) or f"{SettingsManager.current().base_url}/static/placeholder.svg"
+    minutes = channel_index.mix_minutes()
+    every = f"{minutes // 60} h" if minutes % 60 == 0 else f"{minutes} min"
+    meta = {
+        "id": f"{_MIX_META}{key}",
+        "type": "series",
+        "name": f"🔀 {_mix_name(key, titles)}",
+        "poster": poster,
+        "posterShape": "landscape",
+        "background": poster,
+        "description": (f"{len(records)} videos in a random order. Play Episode 1 with Stremio's "
+                        f"'Auto-play next episode' on and it plays straight through. A fresh shuffle every {every}."),
+    }
+    if full:
+        base = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        videos = []
+        for i, rec in enumerate(records):
+            video = {
+                # the real file id, so playback can never drift onto the wrong video
+                "id": f"{_FILE_PREFIX}{rec['chat_id']}:{rec['msg_id']}",
+                "title": _record_display_name(rec),
+                "season": 1,
+                "episode": i + 1,
+                "released": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"),
+            }
+            thumb = await _record_thumb(rec)
+            if thumb:
+                video["thumbnail"] = thumb
+            videos.append(video)
+        meta["videos"] = videos
+    return meta
 
 
 def _ch_id_from_catalog(catalog_id: str):
@@ -2073,7 +2166,7 @@ def _parse_file_id(id: str):
         return None, None
 
 
-async def _record_streams(token: str, rec: dict) -> list:
+async def _record_streams(token: str, rec: dict, binge: Optional[str] = None) -> list:
     settings = SettingsManager.current()
     parsed = rec.get("parsed") or {}
     quality = parsed.get("resolution") or "HD"
@@ -2110,7 +2203,7 @@ async def _record_streams(token: str, rec: dict) -> list:
     def add(suffix: str, link: str):
         out.append({"name": f"{stream_name} {suffix}".strip(), "title": stream_title, "url": link,
                     "size_bytes": size_bytes, "sort_name": sort_name,
-                    "behaviorHints": {"bingeGroup": _binge_group(f"channel-{quality}", suffix), "filename": filename}})
+                    "behaviorHints": {"bingeGroup": binge or _binge_group(f"channel-{quality}", suffix), "filename": filename}})
 
     if cf_enabled():
         cf_url = cf_stream_url(token, enc, quote(filename))
@@ -2392,7 +2485,9 @@ async def get_streams(
     if id.startswith(_FILE_PREFIX):
         chat_id, msg_id = _parse_file_id(id)
         rec = await channel_index.get_record(chat_id, msg_id) if chat_id else None
-        file_streams = await _record_streams(token, rec) if rec else []
+        #----- inside a shuffle playlist (series) every episode shares one binge group, so autoplay never stops to ask
+        binge = "telegram-stremio-shuffle" if media_type == "series" else None
+        file_streams = await _record_streams(token, rec, binge=binge) if rec else []
         return {"streams": file_streams or [_donation()]}
 
     try:

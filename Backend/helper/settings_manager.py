@@ -67,6 +67,8 @@ _DEFAULTS: Dict[str, Any] = {
     "channel_catalog_title_streams": True,
     "channel_catalog_user_channels": [],
     "channel_catalog_channels": [],
+    "channel_mix": True,
+    "channel_mix_minutes": 180,
 }
 
 

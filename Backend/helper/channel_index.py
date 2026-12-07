@@ -21,6 +21,7 @@ feature off (or reverting to upstream) leaves the rest of the app untouched.
 from __future__ import annotations
 
 import asyncio
+import random
 import re
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -44,6 +45,7 @@ BOT_BATCH_DELAY = 0.5
 BOT_MAX_EMPTY_BATCHES = 10         # heuristic stop when the probe message can't be sent
 BULK_WRITE_SIZE = 200
 SEARCH_LIMIT = 300                 # candidates pulled from Mongo for a title search
+MIX_LIMIT = 2000                   # most recent files used for a shuffle playlist
 
 VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".ts", ".m4v", ".mov", ".wmv", ".webm", ".flv", ".m2ts", ".mpg", ".mpeg")
 _NORM_RE = re.compile(r"[^a-z0-9]+")
@@ -68,6 +70,20 @@ def enabled() -> bool:
 
 def title_streams_enabled() -> bool:
     return enabled() and bool(_setting("channel_catalog_title_streams", True))
+
+
+def mix_enabled() -> bool:
+    """Shuffle playlists ("🔀 … · Shuffle" series) for the catalog channels."""
+    return enabled() and bool(_setting("channel_mix", True))
+
+
+def mix_minutes() -> int:
+    """How long one shuffled order lasts before a fresh one is dealt."""
+    try:
+        value = int(_setting("channel_mix_minutes", 180) or 180)
+    except (TypeError, ValueError):
+        value = 180
+    return min(max(value, 5), 7 * 24 * 60)
 
 
 def canonical_chat_id(value) -> Optional[int]:
@@ -406,6 +422,26 @@ async def get_parts(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     if len(ordered) < 2 or [int(r["part"]) for r in ordered] != list(range(1, len(ordered) + 1)):
         return []
     return ordered
+
+
+async def mix_records(chat_ids: List[int], limit: int = MIX_LIMIT) -> List[Dict[str, Any]]:
+    """Playable files of these channels in a shuffled order.
+
+    The order is seeded from the channels and the current time window, so every
+    request inside one window sees the same order (the episode list Stremio
+    shows stays put), and a new window deals a fresh shuffle.
+    """
+    coll = _coll()
+    if coll is None or not chat_ids:
+        return []
+    rows = await coll.find(
+        {"chat_id": {"$in": [int(c) for c in chat_ids]}, "hidden": {"$ne": True}},
+        {"norm": 0, "caption": 0},
+    ).sort([("date", DESCENDING), ("msg_id", DESCENDING)]).limit(limit).to_list(length=limit)
+    window = int(time.time() // (mix_minutes() * 60))
+    rnd = random.Random(f"{','.join(str(c) for c in sorted(chat_ids))}:{window}")
+    rnd.shuffle(rows)
+    return rows
 
 
 async def _max_msg_id(chat_id: int) -> int:

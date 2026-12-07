@@ -976,6 +976,26 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
             <button class="add-btn" onclick="addItem('channel_catalog_channels')">+ Add Channel</button>
         </div>
 
+        <label class="toggle-wrap" style="margin-top:1rem">
+            <input type="checkbox" class="toggle-input" id="channel_mix"
+                {% if settings.channel_mix is not defined or settings.channel_mix %}checked{% endif %}>
+            <span class="toggle-track"></span>
+            <span class="toggle-label">
+                <strong>🔀 Shuffle playlist for each catalog channel</strong>
+                <span style="color:var(--text-sec);font-size:0.8rem;display:block">
+                    Adds a <strong>"🔀 &lt;channel&gt; · Shuffle"</strong> series row (plus "All Channels · Shuffle" when you
+                    have several). Its episodes are the channel's videos in a random order: play Episode 1 with
+                    Stremio's <em>Auto-play next episode</em> on and it plays straight through, like a music playlist.
+                </span>
+            </span>
+        </label>
+        <div style="display:flex;align-items:center;gap:0.6rem;margin-top:0.6rem;font-size:0.82rem;color:var(--text-sec)">
+            <span>New shuffle every</span>
+            <input type="number" id="channel_mix_minutes" class="s-input" min="5" max="10080" step="5"
+                   style="width:6.5rem" value="{{ settings.channel_mix_minutes or 180 }}">
+            <span>minutes</span>
+        </div>
+
         <hr class="divider">
 
         <label class="s-label">
@@ -1922,6 +1942,8 @@ async function saveSettings() {
         channel_catalog_title_streams: document.getElementById('channel_catalog_title_streams').checked,
         channel_catalog_user_channels: collectList('channel_catalog_user_channels'),
         channel_catalog_channels:      collectList('channel_catalog_channels'),
+        channel_mix:                   document.getElementById('channel_mix').checked,
+        channel_mix_minutes:           Math.max(5, parseInt(document.getElementById('channel_mix_minutes').value, 10) || 180),
         announce_new_content:          document.getElementById('announce_new_content').checked,
         announcement_channel:          (function(){const el=document.getElementById('announcement_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         skip_channel:                  (function(){const el=document.getElementById('skip_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
@@ -2091,6 +2113,10 @@ function renderSettings(s) {
     if (ccEl) { ccEl.checked = !!s.channel_catalogs; toggleChannelCatalogFields(); }
     const ctEl = document.getElementById('channel_catalog_title_streams');
     if (ctEl) ctEl.checked = s.channel_catalog_title_streams !== false;
+    const cmEl = document.getElementById('channel_mix');
+    if (cmEl) cmEl.checked = s.channel_mix !== false;
+    const cmmEl = document.getElementById('channel_mix_minutes');
+    if (cmmEl) cmmEl.value = s.channel_mix_minutes || 180;
 
     const ac = document.getElementById('announcement_channel');
     if (ac) {
