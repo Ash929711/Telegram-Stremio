@@ -261,9 +261,13 @@ async def _scene_records() -> List[Dict[str, Any]]:
         return []
     rows = await coll.find({"chat_id": {"$in": chats}, "hidden": {"$ne": True}}, {"norm": 0}) \
         .sort([("chat_id", ASCENDING), ("msg_id", ASCENDING)]).to_list(length=MAX_FILES)
-    # newest copy wins when the exact same file was posted twice
-    rows = channel_index.dedupe(list(reversed(rows)))
-    return list(reversed(rows))
+    # When the same video was posted twice, keep the copy that carries an id tag or a
+    # clip number (so a tag on either copy still counts), else the newest one.
+    def keep_first(r):
+        text = f"{r.get('name') or ''} {r.get('caption') or ''}"
+        return (0 if _id_ref(text) else 1, 0 if (_CLIP.search(text)) else 1, -int(r.get("msg_id") or 0))
+    rows = channel_index.dedupe(sorted(rows, key=keep_first))
+    return sorted(rows, key=lambda r: (r["chat_id"], r["msg_id"]))
 
 
 def _label_clips(items: List[Tuple[dict, dict]]) -> List[Tuple[dict, dict, int]]:
