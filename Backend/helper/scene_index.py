@@ -303,10 +303,34 @@ async def groups(force: bool = False) -> Dict[str, Dict[str, Any]]:
         _resolving.update(pending)
         asyncio.get_event_loop().create_task(_resolve(pending))
 
+    def resolved(d):
+        hit = cached.get(_cache_key(d))
+        return hit if hit and not hit.get("miss") and hit.get("tmdb_id") else None
+
+    # One tagged clip is enough: untagged clips with the same name + year follow it
+    # (shows: same name), even when their own title search found nothing or the wrong title.
+    anchors: Dict[Tuple[str, str, Any], dict] = {}
+    by_name: Dict[Tuple[str, str], List[dict]] = {}
+    for _, d in described:
+        if d.get("tmdb_tag") or d.get("imdb_tag"):
+            hit = resolved(d)
+            if hit:
+                anchors.setdefault((d["kind"], _slug(d["title"]), d.get("year")), hit)
+                by_name.setdefault((d["kind"], _slug(d["title"])), []).append(hit)
+
+    def anchored(d):
+        if d.get("tmdb_tag") or d.get("imdb_tag"):
+            return None
+        hit = anchors.get((d["kind"], _slug(d["title"]), d.get("year")))
+        if hit is None and (d["kind"] == "tv" or not d.get("year")):
+            # no year in a (truncated) name: follow the tag when only one title has that name
+            same = {h["tmdb_id"]: h for h in by_name.get((d["kind"], _slug(d["title"])), [])}
+            hit = next(iter(same.values())) if len(same) == 1 else None
+        return hit
+
     out: Dict[str, Dict[str, Any]] = {}
     for rec, d in described:
-        hit = cached.get(_cache_key(d))
-        hit = hit if hit and not hit.get("miss") and hit.get("tmdb_id") else None
+        hit = anchored(d) or resolved(d)
         fallback = f"{d['kind']}-x-{_slug(d['title'])}" + (f"-{d['year']}" if d.get("year") else "")
         gid = f"{d['kind']}-{hit['tmdb_id']}" if hit else fallback
         g = out.get(gid)
