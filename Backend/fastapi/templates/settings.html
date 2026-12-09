@@ -1039,8 +1039,8 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
             <i class="fa-solid fa-circle-info"></i>
             Files with <code>S01E02</code> become show episodes, the rest are matched to movies by title + year.
             <code>clip 1</code>, <code>clip 2</code>… label the scenes (otherwise upload order), and every quality of the
-            same title shares one card. Add <code>{{ '{tmdb-12345}' }}</code> to a file name or caption to force an exact
-            TMDB match. Scenes stay out of your movie library and off normal movie pages.
+            same title shares one card. Add <code>{{ '{tmdb-12345}' }}</code>, an IMDb id (<code>tt1234567</code>) or an IMDb/TMDB link to the
+            first line of a caption (or the file name) to force an exact match: the same tags work in storage channels. Scenes stay out of your movie library and off normal movie pages.
         </p>
         <div class="multi-list-items" id="scene_channels_items">
             {% for ch in settings.scene_channels or [] %}

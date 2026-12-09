@@ -3,7 +3,8 @@
 Telegram has no folders, so grouping comes from each file's name (and caption):
 
 * ``…S07E01…`` -> an episode of a show; every other file -> a movie (title + year).
-* ``{tmdb-12345}`` anywhere in the name or caption forces that exact TMDB title.
+* ``{tmdb-12345}``, an IMDb id (``tt1234567``) or an IMDb / TMDB link in the name
+  or caption forces that exact title (the same references storage channels accept).
 * ``clip 1`` / ``-clip2`` / ``_clip_3`` numbers a scene; files without a number
   are numbered by upload order after the numbered ones.
 * every quality of the same movie (or episode) lands on the same card.
@@ -33,6 +34,7 @@ GROUP_TTL_SECONDS = 60
 MAX_FILES = 5000
 
 _TMDB_TAG = re.compile(r"\{tmdb-(\d+)\}", re.IGNORECASE)
+_ID_NOISE = re.compile(r"\{tmdb-\d+\}|\btt\d{7,10}\b|\S*(?:imdb\.com|themoviedb\.org)/\S*", re.IGNORECASE)
 _CLIP = re.compile(r"(?:^|[\s._\-\[(~])clip[\s._\-]*(\d{1,3})(?!\d)", re.IGNORECASE)
 _EPISODE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?!\d)", re.IGNORECASE)
 _CLIP_TAIL = re.compile(r"[\s._\-~]*(?:clip[\s._\-]*\d*|-c)\s*$", re.IGNORECASE)
@@ -78,7 +80,7 @@ def describe(rec: Dict[str, Any]) -> Dict[str, Any]:
     text = f"{name} {caption}"
     parsed = rec.get("parsed") or {}
 
-    tag = _TMDB_TAG.search(text)
+    ref = _id_ref(text)
     ep = _EPISODE.search(name) or _EPISODE.search(caption)
     season = int(ep.group(1)) if ep else parsed.get("season")
     episode = int(ep.group(2)) if ep else parsed.get("episode")
@@ -87,7 +89,7 @@ def describe(rec: Dict[str, Any]) -> Dict[str, Any]:
     title = parsed.get("title") or ""
     if ep and (not title or _EPISODE.search(title)):
         title = re.sub(r"[._]+", " ", name[: ep.start()]).strip(" -")
-    title = _CLIP_TAIL.sub("", _TMDB_TAG.sub("", title)).strip(" .-_")
+    title = _CLIP_TAIL.sub("", _ID_NOISE.sub("", title)).strip(" .-_")
     if not title:
         title = re.sub(r"[._]+", " ", re.sub(r"\.\w{2,4}$", "", name)).strip()
 
@@ -98,15 +100,31 @@ def describe(rec: Dict[str, Any]) -> Dict[str, Any]:
         "year": parsed.get("year") if kind == "movie" else None,
         "season": int(season) if season is not None else None,
         "episode": int(episode) if episode is not None else None,
-        "tmdb_tag": tag.group(1) if tag else None,
+        "tmdb_tag": ref if ref and ref.isdigit() else None,
+        "imdb_tag": ref if ref and ref.startswith("tt") else None,
         "clip": int(clip.group(1)) if clip else None,
         "resolution": parsed.get("resolution") or "",
     }
 
 
+def _id_ref(text: str) -> Optional[str]:
+    """The same caption/name references the storage channels accept:
+    {tmdb-12345}, an IMDb id (tt1234567), or an IMDb / TMDB link."""
+    try:
+        from Backend.helper.metadata.common import extract_default_id
+        ref = extract_default_id(text)
+    except Exception:
+        m = _TMDB_TAG.search(text or "")
+        ref = m.group(1) if m else None
+    ref = str(ref).strip().lower() if ref else None
+    return ref if ref and (ref.isdigit() or ref.startswith("tt")) else None
+
+
 def _cache_key(d: Dict[str, Any]) -> str:
     if d.get("tmdb_tag"):
         return f"{d['kind']}:id:{d['tmdb_tag']}"
+    if d.get("imdb_tag"):
+        return f"{d['kind']}:imdb:{d['imdb_tag']}"
     return f"{d['kind']}:{channel_index.normalize(d['title'])}:{d.get('year') or ''}"
 
 
@@ -167,6 +185,13 @@ async def _lookup(d: Dict[str, Any]) -> Optional[dict]:
     if d.get("tmdb_tag"):
         data = await _tmdb_get(f"{kind}/{d['tmdb_tag']}")
         return _slim(kind, data) if data and data.get("id") else None
+    if d.get("imdb_tag"):
+        found = await _tmdb_get(f"find/{d['imdb_tag']}", external_source="imdb_id")
+        hits = (found or {}).get("movie_results" if kind == "movie" else "tv_results") or []
+        if not hits:
+            return None
+        data = await _tmdb_get(f"{kind}/{hits[0]['id']}")
+        return _slim(kind, data if data and data.get("id") else hits[0])
     if kind == "movie":
         res = await _tmdb_get("search/movie", query=d["title"], year=d.get("year"))
         hits = (res or {}).get("results") or []

@@ -274,7 +274,8 @@ def format_imdb_images(imdb_id: str) -> dict:
     }
 
 
-ID_REFS = re.compile(r"(?:https?://)?(?:www\.|m\.)?(?:imdb\.com/title/tt\d+|themoviedb\.org/(?:movie|tv)/\d+)\S*|\btt\d{7,10}\b", re.I)
+TMDB_TAG = re.compile(r"\{tmdb-(\d+)\}", re.I)
+ID_REFS = re.compile(r"\{tmdb-\d+\}|(?:https?://)?(?:www\.|m\.)?(?:imdb\.com/title/tt\d+|themoviedb\.org/(?:movie|tv)/\d+)\S*|\btt\d{7,10}\b", re.I)
 
 
 def has_raw_ref(text) -> bool:
@@ -290,6 +291,9 @@ def caption_with_links(message) -> str:
 def extract_default_id(text: str) -> str | None:
     if not text:
         return None
+    tag = TMDB_TAG.search(text)          # {tmdb-12345}: same tag as the Favorite Scenes channels
+    if tag:
+        return tag.group(1)
     bare_imdb = re.search(r"\b(tt\d{7,10})\b", text)
     if bare_imdb:
         return bare_imdb.group(1)
