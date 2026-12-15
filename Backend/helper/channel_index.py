@@ -530,10 +530,18 @@ def _title_tokens(s: str) -> set:
     return set(normalize(s).split())
 
 
+# Country tags release names add to a show title ("Shameless US", "The Office UK")
+_REGION_TOKENS = {"us", "usa", "uk", "au", "aus", "ca", "nz"}
+
+
 def title_score(found: str, expected: str) -> float:
     e, f = _title_tokens(expected), _title_tokens(found)
     if not e or not f:
         return 0.0
+    # ignore a country tag the expected title doesn't have ("Shameless US" == "Shameless")
+    extra_region = (f - e) & _REGION_TOKENS
+    if extra_region and f - extra_region:
+        f = f - extra_region
     common = len(e & f)
     if not common:
         return 0.0
