@@ -190,6 +190,14 @@ def classify(message) -> Optional[Dict[str, Any]]:
         return None
     name = _media_name(message)
     split = parse_split_info(name) if name else None
+    if not split:
+        # Forwarded/renamed uploads often have a mangled file name
+        # ("Movie_2006_1080p_mkv.001") while the caption keeps the real one
+        # ("Movie.2006.1080p.mkv.zip.001"): fall back to the caption.
+        caption_name = _first_line(getattr(message, "caption", None))
+        caption_split = parse_split_info(caption_name) if caption_name and caption_name != name else None
+        if caption_split:
+            name, split = caption_name, caption_split
     if split:
         key, part = split
         return {"media": media, "kind": "part", "split_key": key, "part": int(part),
