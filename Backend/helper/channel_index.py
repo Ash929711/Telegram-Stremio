@@ -436,6 +436,23 @@ async def search_all(query: str, chat_ids: Optional[List[int]] = None, limit: in
     return dedupe(rows)[skip:skip + limit]
 
 
+_STOPWORDS = {"the", "and", "what", "you", "your", "for", "with", "from", "this", "that", "are", "was", "who", "how", "why", "not"}
+
+
+async def search_any(tokens: List[str], limit: int = SEARCH_LIMIT) -> List[Dict[str, Any]]:
+    """Files whose name contains ANY of the tokens (used as a loose fallback)."""
+    coll = _coll()
+    tokens = [t for t in tokens if t]
+    if coll is None or not tokens:
+        return []
+    parts = [{"$or": [{"norm": {"$regex": rf"(?:^| ){re.escape(t)}"}} for t in tokens]},
+             {"hidden": {"$ne": True}}]
+    if scene_channels():
+        parts.append({"chat_id": {"$nin": scene_channels()}})
+    rows = await coll.find({"$and": parts}, {"norm": 0}).sort("date", DESCENDING).to_list(length=LIST_SCAN_LIMIT)
+    return dedupe(rows)[:limit]
+
+
 async def get_parts(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     """All parts of a split set (ordered), or [] when the set is incomplete."""
     coll = _coll()
@@ -604,6 +621,14 @@ async def find_title_matches(expected_title: str, year: Optional[int] = None,
     if not tokens:
         tokens = normalize(expected_title).split()
     candidates = await search_all(" ".join(tokens[:4]))
+    matches = [r for r in candidates if matches_title(r, expected_title, year, season, episode)]
+    if matches:
+        return matches
+    # Fallback: the file may use another name for the title ("Ask Me What You Want aka
+    # Pideme lo que quieras" for a card titled "Tell Me What You Want"). Pull files that
+    # share any distinctive word and let matches_title() decide.
+    loose = [t for t in tokens if len(t) > 2 and t not in _STOPWORDS] or tokens
+    candidates = await search_any(loose[:6])
     return [r for r in candidates if matches_title(r, expected_title, year, season, episode)]
 
 
