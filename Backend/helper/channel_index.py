@@ -588,29 +588,31 @@ async def _chat_title(client, chat_id: int) -> str:
 
 
 async def _sync_with_history(client, chat_id: int, source: str, newer_than: int) -> Tuple[int, int]:
-    """Walk a channel's videos/documents newest-first (needs a user session). Returns (written, max_id)."""
+    """Walk a channel's full message history newest-first (needs a user session). Returns (written, max_id)."""
     title = await _chat_title(client, chat_id)
     buf: List[Dict[str, Any]] = []
     written = 0
     max_id = newer_than
-    for msg_filter in (enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT):
-        try:
-            async for message in client.search_messages(chat_id, filter=msg_filter):
-                if message.id <= newer_than:
-                    break
-                max_id = max(max_id, message.id)
-                rec = build_record(message, chat_id, source, title)
-                if rec:
-                    buf.append(rec)
-                if len(buf) >= BULK_WRITE_SIZE:
-                    written += await upsert_records(buf)
-                    buf = []
-        except FloodWait as e:
-            LOGGER.info(f"[ChannelIndex] FloodWait {e.value}s on {title}")
-            await asyncio.sleep(e.value)
-        except Exception as e:
-            LOGGER.warning(f"[ChannelIndex] history read failed for {title} ({chat_id}): {e}")
-            _status["last_error"] = f"{title}: {e}"
+    # Read the real message history, not Telegram's search index: posts that
+    # Telegram never indexed for search (it happens, silently) are still in the
+    # history, so search_messages(filter=...) would skip them forever.
+    try:
+        async for message in client.get_chat_history(chat_id):
+            if message.id <= newer_than:
+                break
+            max_id = max(max_id, message.id)
+            rec = build_record(message, chat_id, source, title)
+            if rec:
+                buf.append(rec)
+            if len(buf) >= BULK_WRITE_SIZE:
+                written += await upsert_records(buf)
+                buf = []
+    except FloodWait as e:
+        LOGGER.info(f"[ChannelIndex] FloodWait {e.value}s on {title}")
+        await asyncio.sleep(e.value)
+    except Exception as e:
+        LOGGER.warning(f"[ChannelIndex] history read failed for {title} ({chat_id}): {e}")
+        _status["last_error"] = f"{title}: {e}"
     if buf:
         written += await upsert_records(buf)
     return written, max_id
