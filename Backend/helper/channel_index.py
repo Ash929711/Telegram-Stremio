@@ -24,6 +24,7 @@ import asyncio
 import random
 import re
 import time
+import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import PTN
@@ -527,7 +528,12 @@ async def counts_by_channel() -> Dict[int, int]:
 # ── Title matching (for "click any movie in Stremio") ───────────────────────
 
 def _title_tokens(s: str) -> set:
-    return set(normalize(s).split())
+    # fold accents so "Pídeme" == "Pideme"
+    folded = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode("ascii")
+    return set(normalize(folded).split())
+
+
+_AKA_RE = re.compile(r"(?i)\s+(?:aka|a\.k\.a\.?)\s+")
 
 
 # Country tags release names add to a show title ("Shameless US", "The Office UK")
@@ -535,6 +541,14 @@ _REGION_TOKENS = {"us", "usa", "uk", "au", "aus", "ca", "nz"}
 
 
 def title_score(found: str, expected: str) -> float:
+    # "Movie A aka Movie B": score each alternate title and keep the best
+    alts = [a for a in _AKA_RE.split(found or "") if a.strip()]
+    if len(alts) > 1:
+        return max(_title_score_one(a, expected) for a in alts)
+    return _title_score_one(found, expected)
+
+
+def _title_score_one(found: str, expected: str) -> float:
     e, f = _title_tokens(expected), _title_tokens(found)
     if not e or not f:
         return 0.0
