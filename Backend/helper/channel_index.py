@@ -683,6 +683,8 @@ PACK_SCAN_TIMEOUT = 25
 PACK_SCAN_RETRY = 6 * 3600
 PACK_SCAN_PER_REQUEST = 3
 PACK_SCAN_PER_CYCLE = 60
+PACK_MIN_EPISODE_BYTES = 30 * 1024 * 1024
+_SAMPLE_RE = re.compile(r"(?i)(?:^|[^a-z])(sample|trailer|teaser|preview)(?:[^a-z]|$)")
 
 
 def is_pack_candidate(rec: Dict[str, Any]) -> bool:
@@ -716,6 +718,8 @@ def _pack_entries(raw: List[Dict[str, Any]], rec: Dict[str, Any]) -> List[Dict[s
         name = path.split("/")[-1]
         if not name.lower().endswith(VIDEO_EXTS) or int(e.get("method", 1)) != 0 or int(e.get("size", 0)) <= 0:
             continue
+        if _SAMPLE_RE.search(path) or int(e["size"]) < PACK_MIN_EPISODE_BYTES:
+            continue    # samples / trailers, also when they carry an episode number
         p = _parse(name)
         eps = p.get("episodes") or []
         if not eps:
