@@ -2223,6 +2223,8 @@ async def _record_payload(rec: dict, parts: Optional[list] = None) -> Optional[s
         payload = {"chat_id": channel_index.short_chat_id(cid), "msg_id": mid}
     if rec.get("zip"):
         payload["zip"] = True
+        if rec.get("pack_entry"):
+            payload["entry"] = rec["pack_entry"]     # one episode inside a season zip
     if user:
         parsed = rec.get("parsed") or {}
         payload.update({"global": True, "title": rec.get("name", ""),
@@ -2299,6 +2301,9 @@ async def _record_streams(token: str, rec: dict, binge: Optional[str] = None) ->
         if not parts:
             return []
         size_bytes = sum(int(p.get("size", 0) or 0) for p in parts)
+    pack = rec.get("pack_entry")
+    if pack:
+        size_bytes = int(pack.get("s") or size_bytes)
     size = get_readable_file_size(size_bytes)
     enc = await _record_payload(rec, parts)
     if not enc:
@@ -2309,7 +2314,9 @@ async def _record_streams(token: str, rec: dict, binge: Optional[str] = None) ->
     stream_name = sort_name = f"📡 {quality}"
     if source:
         stream_title = f"{stream_title}\n📡 {source}"
-    if parts:
+    if pack:
+        stream_title += " · 📦 season zip" + (f" ({len(parts)} parts)" if parts else "")
+    elif parts:
         stream_title += f" · 📦 {len(parts)} {'zip parts' if rec.get('zip') else 'parts'}"
     elif rec.get("kind") == "zip":
         stream_title += " · 📦 zip"
@@ -2326,7 +2333,7 @@ async def _record_streams(token: str, rec: dict, binge: Optional[str] = None) ->
                     "size_bytes": size_bytes, "sort_name": sort_name,
                     "behaviorHints": {"bingeGroup": binge or _binge_group(f"channel-{quality}", suffix), "filename": filename}})
 
-    if cf_enabled():
+    if cf_enabled() and not pack:
         cf_url = cf_stream_url(token, enc, quote(filename))
         if settings.cf_stream_mode == "cloudflare":
             add("", cf_url)
