@@ -25,7 +25,7 @@ from Backend.helper.pyro import get_thumb_download_target
 from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.utils import track_usage
 from Backend.helper.virtual_dl import resolve_virtual_parts, virtual_stream_generator
-from Backend.helper.zip_stream import resolve_zip_entry
+from Backend.helper.zip_stream import list_zip_entries, resolve_zip_entry, resolve_zip_entry_at
 from Backend.logger import LOGGER
 import Backend.pyrofork.bot as botmod
 from Backend.pyrofork.bot import (
@@ -360,7 +360,7 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
         if decoded.get("zip"):
             return await global_zip_media_streamer(
                 request=request, parts_payload=decoded["parts"],
-                token=token, token_data=token_data, stream_id_hash=id,
+                token=token, token_data=token_data, stream_id_hash=id, entry=decoded.get("entry"),
             )
         if "parts" in decoded:
             return await global_virtual_media_streamer(
@@ -376,7 +376,7 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
         if decoded.get("zip"):
             return await db_zip_media_streamer(
                 request=request, parts_payload=decoded["parts"],
-                token=token, token_data=token_data, stream_id_hash=id,
+                token=token, token_data=token_data, stream_id_hash=id, entry=decoded.get("entry"),
             )
         return await virtual_media_streamer(
             request=request, parts_payload=decoded["parts"],
@@ -412,8 +412,12 @@ async def _bots_can_serve(decoded: dict) -> bool:
 
 async def _serve_global_via_bots(request: Request, decoded: dict, token: str, token_data: dict, id: str):
     if "parts" in decoded:
-        streamer_fn = db_zip_media_streamer if decoded.get("zip") else virtual_media_streamer
-        return await streamer_fn(
+        if decoded.get("zip"):
+            return await db_zip_media_streamer(
+                request=request, parts_payload=decoded["parts"],
+                token=token, token_data=token_data, stream_id_hash=id, entry=decoded.get("entry"),
+            )
+        return await virtual_media_streamer(
             request=request, parts_payload=decoded["parts"],
             token=token, token_data=token_data, stream_id_hash=id,
         )
@@ -678,7 +682,7 @@ async def _read_virtual_range(parts, start, length, streamer, request, client_in
 #----- Stream a split ZIP archive (.zip.001/.002 ...) as its inner video, with seeking.
 #----- Only STORED (uncompressed) archives are seekable; the inner file bytes are served
 #----- directly at their offset inside the concatenated zip (no stream-unzip needed).
-async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, prefix_100, parallelism, prefetch_count):
+async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, prefix_100, parallelism, prefetch_count, entry_hint=None):
     if streamer is None:
         raise HTTPException(status_code=503, detail="ZIP streaming is unavailable (no client/session)")
 
@@ -689,7 +693,11 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     async def _read(off, length):
         return await _read_virtual_range(parts, off, length, streamer, request, client_index, parallelism, prefetch_count)
 
-    entry = await resolve_zip_entry(_read, zip_size)
+    #----- Season zips: the stream id names which file inside the archive to play
+    if entry_hint:
+        entry = await resolve_zip_entry_at(_read, zip_size, entry_hint)
+    else:
+        entry = await resolve_zip_entry(_read, zip_size)
     if not entry:
         raise HTTPException(status_code=415, detail="Unreadable or incomplete split archive")
     if entry["method"] != 0:
@@ -735,21 +743,40 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
 
 
 #----- ZIP split from Global Search (streamed via the Userbot session)
-async def global_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None):
+async def global_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None, entry: dict = None):
     return await _zip_media_streamer(
         request, parts_payload, token, token_data, stream_id_hash,
-        _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False, *_userbot_parallel(),
+        _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False, *_userbot_parallel(), entry_hint=entry,
     )
 
 
 #----- ZIP split from the indexed library (streamed via the multi-bot pool)
-async def db_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None):
+async def db_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None, entry: dict = None):
     index, streamer, _ = await _db_client(lambda s: resolve_virtual_parts(parts_payload[:1], s))
     parallelism, prefetch_count = _prefetch_for(index)
     return await _zip_media_streamer(
         request, parts_payload, token, token_data, stream_id_hash,
-        streamer, index, True, parallelism, prefetch_count,
+        streamer, index, True, parallelism, prefetch_count, entry_hint=entry,
     )
+
+
+#----- List the files inside an indexed zip (season packs). Reads only the archive's directory.
+async def list_archive_entries(parts_payload: list, use_userbot: bool) -> list:
+    if use_userbot:
+        streamer, index, prefix_100 = _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False
+    else:
+        index, streamer, _ = await _db_client(lambda s: resolve_virtual_parts(parts_payload[:1], s))
+        prefix_100 = True
+    if streamer is None:
+        return []
+    parts, zip_size = await resolve_virtual_parts(parts_payload, streamer, prefix_100=prefix_100)
+    if not parts or zip_size <= 0:
+        return []
+
+    async def _read(off, length):
+        return await _read_virtual_range(parts, off, length, streamer, None, index, 1, 1)
+
+    return await list_zip_entries(_read, zip_size)
 
 
 #----- Live and recent stream telemetry, pruning stale active entries
