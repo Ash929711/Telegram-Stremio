@@ -2366,6 +2366,12 @@ async def _channel_title_streams(token: str, media_type: str, imdb_id, kitsu_id,
     matches = await channel_index.find_title_matches(title, year, season, episode)
     if not matches and season is not None and episode is not None and absolute_episode is not None:
         matches = await channel_index.find_title_matches(title, year, None, absolute_episode)
+    if not matches and imdb_id and str(imdb_id).startswith("tt"):
+        # The card may be named differently from the files (IMDb English title vs release name)
+        for alt in await channel_index.alt_titles_for_imdb(imdb_id, media_type, title):
+            matches = await channel_index.find_title_matches(alt, year, season, episode)
+            if matches:
+                break
     if not matches:
         return []
 
