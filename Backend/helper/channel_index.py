@@ -327,6 +327,30 @@ async def ensure_indexes() -> None:
         LOGGER.warning(f"[ChannelIndex] index creation failed: {e}")
 
 
+_BOT_SOURCES: Dict[str, Any] = {"at": 0.0, "ids": set()}
+
+
+async def bots_can_read(chat_id) -> bool:
+    """True for AUTH/manual channels and indexed channels synced through the bots."""
+    cid = canonical_chat_id(chat_id)
+    if cid is None:
+        return False
+    if cid in library_channels():
+        return True
+    now = time.time()
+    if now - _BOT_SOURCES["at"] > 120:
+        try:
+            state = await _load_state()
+            _BOT_SOURCES["ids"] = {
+                int(k) for k, v in (state.get("sources") or {}).items()
+                if v == "bot" and str(k).lstrip("-").isdigit()
+            }
+        except Exception as e:
+            LOGGER.debug(f"[ChannelIndex] bot source lookup failed: {e}")
+        _BOT_SOURCES["at"] = now
+    return cid in _BOT_SOURCES["ids"] and cid in indexed_channels()
+
+
 async def _load_state() -> Dict[str, Any]:
     sc = _state_coll()
     if sc is None:
