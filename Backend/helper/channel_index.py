@@ -453,6 +453,44 @@ async def search_any(tokens: List[str], limit: int = SEARCH_LIMIT) -> List[Dict[
     return dedupe(rows)[:limit]
 
 
+async def alt_titles_for_imdb(imdb_id: str, media_type: str, primary: str = "") -> List[str]:
+    """Other names a title is known by (TMDB title, original title, alternative titles).
+
+    Cinemeta sometimes names a card by IMDb's English title ("Seeking True Love") while the
+    files use the release name ("Bareilly.Ki.Barfi.2017..."). Only Latin-script names are
+    returned, since file names are Latin-script.
+    """
+    if not imdb_id or not str(imdb_id).startswith("tt"):
+        return []
+    try:
+        from Backend.helper.metadata.providers.cinemeta import get_detail
+        from Backend.helper.metadata.providers import tmdb as tmdb_provider
+        detail = await get_detail(imdb_id=imdb_id, media_type="tvSeries" if media_type == "series" else "movie")
+        tmdb_id = (detail or {}).get("moviedb_id")
+        if not tmdb_id:
+            return []
+        kind = "movie" if media_type == "movie" else "tv"
+        names: List[str] = []
+        det = await tmdb_provider.details(kind, tmdb_id)
+        if det is not None:
+            for attr in ("title", "original_title", "name", "original_name"):
+                val = getattr(det, attr, None)
+                if val:
+                    names.append(val)
+        names += await tmdb_provider._tmdb_alternative_titles(kind, tmdb_id) or []
+    except Exception as e:
+        LOGGER.debug(f"[ChannelIndex] alt titles failed for {imdb_id}: {e}")
+        return []
+    seen = {frozenset(_title_tokens(primary))} if primary else set()
+    out: List[str] = []
+    for n in names:
+        toks = frozenset(_title_tokens(n))
+        if toks and toks not in seen:
+            seen.add(toks)
+            out.append(n)
+    return out[:8]
+
+
 async def get_parts(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     """All parts of a split set (ordered), or [] when the set is incomplete."""
     coll = _coll()
