@@ -109,6 +109,11 @@ async def resolve_zip_entry(read, zip_size):
         tail = await read(zip_size - tail_len, tail_len)
         cd = _parse_central_directory(tail, zip_size - tail_len, zip_size)
         if not cd or cd["method"] != STORED or cd["size"] <= 0:
+            #----- Archive of a folder: the first entry is the folder itself; use the largest file
+            files = [e for e in await list_zip_entries(read, zip_size) if e["size"] > 0]
+            if files:
+                best = max(files, key=lambda e: e["size"])
+                return await resolve_zip_entry_at(read, zip_size, {"o": best["local_offset"], "s": best["size"], "n": best["name"]}) or lh
             return lh
 
         lh_buf = await read(cd["local_offset"], min(4096, zip_size - cd["local_offset"]))
@@ -158,9 +163,11 @@ async def list_zip_entries(read, zip_size):
         tail = await read(tail_base, tail_len)
         span = _central_directory_span(tail, tail_base)
         if not span:
+            LOGGER.warning(f"[ZIP] No end-of-archive record in the last {tail_len} bytes (size {zip_size})")
             return []
         cd_offset, cd_size, count = span
         if cd_size <= 0 or cd_size > MAX_CENTRAL_DIRECTORY or cd_offset + cd_size > zip_size:
+            LOGGER.warning(f"[ZIP] Bad directory span offset={cd_offset} size={cd_size} archive={zip_size}")
             return []
         if cd_offset >= tail_base:
             cd = tail[cd_offset - tail_base:cd_offset - tail_base + cd_size]
@@ -183,6 +190,8 @@ async def list_zip_entries(read, zip_size):
                 entries.append({"name": name, "method": method, "size": uncomp,
                                  "comp_size": comp, "local_offset": local_offset})
             o += 46 + name_len + extra_len + comment_len
+        if not entries:
+            LOGGER.warning(f"[ZIP] Directory had no readable file records (count={count}, bytes={len(cd)}, head={cd[:4].hex()})")
         return entries
     except Exception as e:
         LOGGER.warning(f"[ZIP] Failed to list archive entries: {e}")
