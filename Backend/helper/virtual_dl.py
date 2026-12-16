@@ -1,4 +1,3 @@
-import asyncio
 import math
 from typing import Dict, List, Optional, Tuple
 
@@ -39,23 +38,6 @@ def parts_overlapping_range(parts: List[Dict], start: int, end: int) -> List[Dic
     return [p for p in parts if not (p["cum_start"] + p["size"] - 1 < start or p["cum_start"] > end)]
 
 
-#----- File ids of one part for the extra bots (bots that can't see it are skipped)
-async def _extra_clients_for_part(extra_streamers, part: Dict) -> list:
-    if not extra_streamers:
-        return []
-
-    async def _one(ec_idx: int, ec_streamer: ByteStreamer):
-        try:
-            fid = await ec_streamer.get_file_properties(chat_id=part["chat_id"], message_id=part["msg_id"])
-            return (ec_idx, ec_streamer, fid)
-        except Exception as e:
-            LOGGER.debug("Extra client %s cannot fetch part %s: %s", ec_idx, part.get("index"), e)
-            return None
-
-    results = await asyncio.gather(*[_one(i, s) for i, s in extra_streamers])
-    return [r for r in results if r is not None]
-
-
 #----- Yield bytes across the virtual range [start, end], transparently spanning parts
 async def virtual_stream_generator(
     parts: List[Dict],
@@ -69,10 +51,7 @@ async def virtual_stream_generator(
     stream_id: str,
     parallelism: int,
     prefetch_count: int,
-    extra_streamers: Optional[List[Tuple[int, ByteStreamer]]] = None,
 ):
-    """extra_streamers: other bots [(index, streamer)] that fetch chunks of each part
-    alongside the main one, so split/zip media gets the same multi-bot speed as single files."""
     pos = start
     for part in parts:
         part_start = part["cum_start"]
@@ -90,8 +69,6 @@ async def virtual_stream_generator(
         last_part_cut = (local_end % chunk_size) + 1
         part_count = math.ceil(local_end / chunk_size) - math.floor(offset / chunk_size)
 
-        extra_clients = await _extra_clients_for_part(extra_streamers, part)
-
         body_gen = await streamer.prefetch_stream(
             file_id=part["file_id"],
             client_index=client_index,
@@ -107,7 +84,6 @@ async def virtual_stream_generator(
             request=request,
             chat_id=part["chat_id"],
             message_id=part["msg_id"],
-            extra_clients=extra_clients,
         )
 
         async for chunk in body_gen:
