@@ -123,3 +123,86 @@ async def resolve_zip_entry(read, zip_size):
     except Exception as e:
         LOGGER.warning(f"[ZIP] Failed to resolve inner entry: {e}")
         return None
+
+
+#----- Locate the central directory from the archive's tail: (offset, size, entry count)
+def _central_directory_span(tail, tail_base):
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 22 > len(tail):
+        return None
+    count = _u16(tail, eocd + 10)
+    cd_size = _u32(tail, eocd + 12)
+    cd_offset = _u32(tail, eocd + 16)
+    if 0xFFFFFFFF in (cd_size, cd_offset) or count == 0xFFFF:
+        z64loc = tail.rfind(b"PK\x06\x07", 0, eocd)
+        if z64loc < 0:
+            return None
+        rel = _u64(tail, z64loc + 8) - tail_base
+        if not (0 <= rel and rel + 56 <= len(tail)) or tail[rel:rel + 4] != b"PK\x06\x06":
+            return None
+        count = _u64(tail, rel + 32)
+        cd_size = _u64(tail, rel + 40)
+        cd_offset = _u64(tail, rel + 48)
+    return cd_offset, cd_size, count
+
+
+#----- Every file inside a (possibly split) zip, from its central directory.
+#----- Returns [{"name", "method", "size", "comp_size", "local_offset"}] or [] if unreadable.
+MAX_CENTRAL_DIRECTORY = 8 * 1024 * 1024
+
+
+async def list_zip_entries(read, zip_size):
+    try:
+        tail_len = min(262144, zip_size)
+        tail_base = zip_size - tail_len
+        tail = await read(tail_base, tail_len)
+        span = _central_directory_span(tail, tail_base)
+        if not span:
+            return []
+        cd_offset, cd_size, count = span
+        if cd_size <= 0 or cd_size > MAX_CENTRAL_DIRECTORY or cd_offset + cd_size > zip_size:
+            return []
+        if cd_offset >= tail_base:
+            cd = tail[cd_offset - tail_base:cd_offset - tail_base + cd_size]
+        else:
+            cd = await read(cd_offset, cd_size)
+        entries, o = [], 0
+        while o + 46 <= len(cd) and cd[o:o + 4] == b"PK\x01\x02" and len(entries) < max(count, 1) + 1:
+            method = _u16(cd, o + 10)
+            comp = _u32(cd, o + 20)
+            uncomp = _u32(cd, o + 24)
+            name_len = _u16(cd, o + 28)
+            extra_len = _u16(cd, o + 30)
+            comment_len = _u16(cd, o + 32)
+            local_offset = _u32(cd, o + 42)
+            name = cd[o + 46:o + 46 + name_len].decode("utf-8", "ignore")
+            extra = cd[o + 46 + name_len:o + 46 + name_len + extra_len]
+            if 0xFFFFFFFF in (uncomp, comp, local_offset):
+                uncomp, comp, local_offset = _zip64_sizes(extra, uncomp, comp, need_offset=True, offset=local_offset)
+            if name and not name.endswith("/"):
+                entries.append({"name": name, "method": method, "size": uncomp,
+                                 "comp_size": comp, "local_offset": local_offset})
+            o += 46 + name_len + extra_len + comment_len
+        return entries
+    except Exception as e:
+        LOGGER.warning(f"[ZIP] Failed to list archive entries: {e}")
+        return []
+
+
+#----- Resolve one chosen file inside a zip (hint from list_zip_entries: o=local offset, s=size)
+async def resolve_zip_entry_at(read, zip_size, hint):
+    try:
+        local_offset, size = int(hint["o"]), int(hint["s"])
+        if local_offset < 0 or size <= 0 or local_offset >= zip_size:
+            return None
+        lh = parse_local_header(await read(local_offset, min(4096, zip_size - local_offset)))
+        if not lh:
+            return None
+        data_offset = local_offset + lh["data_offset"]
+        if data_offset + size > zip_size:
+            return None
+        return {"method": lh["method"], "name": lh["name"] or hint.get("n", ""), "data_offset": data_offset,
+                "size": size, "comp_size": size, "has_descriptor": lh["has_descriptor"]}
+    except Exception as e:
+        LOGGER.warning(f"[ZIP] Failed to resolve chosen entry: {e}")
+        return None
