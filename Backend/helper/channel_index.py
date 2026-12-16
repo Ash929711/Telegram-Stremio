@@ -674,6 +674,147 @@ def matches_title(rec: Dict[str, Any], expected_title: str, year: Optional[int],
     return True
 
 
+# ── Season zips ──────────────────────────────────────────────────────────────
+# A whole season zipped into one archive ("Show.S02.1080p.zip[.001]") has no episode
+# number in its name. Its directory is read once (a small read at the archive's end) and
+# each episode inside is offered on its own episode card. Per-episode zips are untouched.
+
+PACK_SCAN_TIMEOUT = 25
+PACK_SCAN_RETRY = 6 * 3600
+PACK_SCAN_PER_REQUEST = 3
+PACK_SCAN_PER_CYCLE = 60
+
+
+def is_pack_candidate(rec: Dict[str, Any]) -> bool:
+    """A zip (or first part of a split zip) whose name carries no episode number."""
+    if not rec or not rec.get("zip") or rec.get("kind") not in ("zip", "part"):
+        return False
+    if rec.get("kind") == "part" and int(rec.get("part", 0) or 0) != 1:
+        return False
+    parsed = rec.get("parsed") or {}
+    if parsed.get("episodes") or parsed.get("episode") is not None:
+        return False
+    if parsed.get("season") is not None:
+        return True
+    return not parsed.get("year")      # "Show Complete.zip": no season, no year
+
+
+def _pack_needs_scan(rec: Dict[str, Any]) -> bool:
+    if not is_pack_candidate(rec):
+        return False
+    scan = rec.get("pack_scan")
+    if not scan:
+        return True
+    return not scan.get("ok") and time.time() - float(scan.get("at", 0)) > PACK_SCAN_RETRY
+
+
+def _pack_entries(raw: List[Dict[str, Any]], rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    base_season = (rec.get("parsed") or {}).get("season")
+    out = []
+    for e in raw:
+        path = e.get("name") or ""
+        name = path.split("/")[-1]
+        if not name.lower().endswith(VIDEO_EXTS) or int(e.get("method", 1)) != 0 or int(e.get("size", 0)) <= 0:
+            continue
+        p = _parse(name)
+        eps = p.get("episodes") or []
+        if not eps:
+            continue
+        season = p.get("season")
+        if season is None and "/" in path:
+            season = _parse(path.replace("/", " ")).get("season")
+        if season is None:
+            season = base_season
+        out.append({"n": name, "s": int(e["size"]), "o": int(e["local_offset"]),
+                    "season": season, "episodes": [int(x) for x in eps], "res": p.get("resolution")})
+    out.sort(key=lambda x: (x["season"] if x["season"] is not None else 0, x["episodes"][0]))
+    return out
+
+
+async def scan_pack(rec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """Read and store the episode list of one season zip. None = not ready (parts missing)."""
+    coll = _coll()
+    if coll is None:
+        return None
+    if rec.get("kind") == "part":
+        parts = await get_parts(rec)
+        if not parts:
+            return None
+        msg_ids = [int(p["msg_id"]) for p in parts]
+    else:
+        msg_ids = [int(rec["msg_id"])]
+    user = rec.get("src") == "user"
+    chat = int(rec["chat_id"]) if user else short_chat_id(int(rec["chat_id"]))
+    payload = [{"chat_id": chat, "msg_id": m} for m in msg_ids]
+    now = time.time()
+    try:
+        from Backend.fastapi.routes.stream_routes import list_archive_entries
+        raw = await asyncio.wait_for(list_archive_entries(payload, user), timeout=PACK_SCAN_TIMEOUT)
+    except Exception as e:
+        LOGGER.warning(f"[ChannelIndex] season zip scan failed for {rec.get('name')}: {e}")
+        raw = None
+    entries = _pack_entries(raw or [], rec)
+    scan = {"at": now, "ok": raw is not None and len(raw) > 0, "files": len(raw or []), "episodes": len(entries)}
+    await coll.update_one({"_id": rec["_id"]}, {"$set": {"pack_entries": entries, "pack_scan": scan}})
+    rec["pack_entries"], rec["pack_scan"] = entries, scan
+    if entries:
+        LOGGER.info(f"[ChannelIndex] season zip {rec.get('name')}: {len(entries)} episode(s) inside")
+    return entries
+
+
+def expand_pack(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """One record per episode inside a scanned season zip (same archive, a chosen entry)."""
+    out = []
+    for e in rec.get("pack_entries") or []:
+        parsed = dict(rec.get("parsed") or {})
+        if e.get("season") is not None:
+            parsed["season"] = e["season"]
+        parsed["episodes"] = list(e["episodes"])
+        parsed["episode"] = e["episodes"][0]
+        if e.get("res"):
+            parsed["resolution"] = e["res"]
+        r = dict(rec)
+        r.update(parsed=parsed, name=e["n"], size=e["s"], pack_name=rec.get("name"),
+                 pack_entry={"o": e["o"], "s": e["s"], "n": e["n"]})
+        out.append(r)
+    return out
+
+
+async def _with_packs(candidates: List[Dict[str, Any]], expected_title: str) -> List[Dict[str, Any]]:
+    """Swap season zips for their episodes, reading a new zip's directory on first use."""
+    scanned, out = 0, []
+    for rec in candidates:
+        if is_pack_candidate(rec):
+            if (_pack_needs_scan(rec) and scanned < PACK_SCAN_PER_REQUEST
+                    and title_score((rec.get("parsed") or {}).get("title") or "", expected_title) >= 0.75):
+                scanned += 1
+                await scan_pack(rec)
+            if rec.get("pack_entries"):
+                out.extend(expand_pack(rec))
+                continue
+        out.append(rec)
+    return out
+
+
+async def scan_packs(limit: int = PACK_SCAN_PER_CYCLE) -> int:
+    """Background pass: read the directory of season zips not scanned yet."""
+    coll = _coll()
+    if coll is None:
+        return 0
+    rows = await coll.find({"zip": True, "hidden": False}).sort("date", DESCENDING).to_list(length=LIST_SCAN_LIMIT)
+    done = 0
+    for rec in rows:
+        if done >= limit:
+            break
+        if not _pack_needs_scan(rec):
+            continue
+        res = await scan_pack(rec)
+        if res is not None:
+            done += 1
+        await asyncio.sleep(1)
+    return done
+
+
 async def find_title_matches(expected_title: str, year: Optional[int] = None,
                              season: Optional[int] = None, episode: Optional[int] = None) -> List[Dict[str, Any]]:
     if not expected_title:
@@ -682,7 +823,7 @@ async def find_title_matches(expected_title: str, year: Optional[int] = None,
     tokens = [t for t in normalize(expected_title).split() if len(t) > 1 or t.isdigit()]
     if not tokens:
         tokens = normalize(expected_title).split()
-    candidates = await search_all(" ".join(tokens[:4]))
+    candidates = await _with_packs(await search_all(" ".join(tokens[:4])), expected_title)
     matches = [r for r in candidates if matches_title(r, expected_title, year, season, episode)]
     if matches:
         return matches
@@ -690,7 +831,7 @@ async def find_title_matches(expected_title: str, year: Optional[int] = None,
     # Pideme lo que quieras" for a card titled "Tell Me What You Want"). Pull files that
     # share any distinctive word and let matches_title() decide.
     loose = [t for t in tokens if len(t) > 2 and t not in _STOPWORDS] or tokens
-    candidates = await search_any(loose[:6])
+    candidates = await _with_packs(await search_any(loose[:6]), expected_title)
     return [r for r in candidates if matches_title(r, expected_title, year, season, episode)]
 
 
@@ -903,6 +1044,10 @@ async def run_forever() -> None:
         try:
             if enabled():
                 await sync_all()
+                try:
+                    await scan_packs()
+                except Exception as e:
+                    LOGGER.warning(f"[ChannelIndex] season zip scan error: {e}")
                 if scene_channels():
                     from Backend.helper import scene_index
                     await scene_index.warm()
