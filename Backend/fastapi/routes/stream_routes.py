@@ -17,7 +17,7 @@ from Backend import db
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
-from Backend.helper import channel_index, own_bots
+from Backend.helper import own_bots
 from Backend.helper.cf_stream import cf_stream_url
 from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer
 from Backend.helper.encrypt import decode_string, encode_string
@@ -25,7 +25,7 @@ from Backend.helper.pyro import get_thumb_download_target
 from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.utils import track_usage
 from Backend.helper.virtual_dl import resolve_virtual_parts, virtual_stream_generator
-from Backend.helper.zip_stream import list_zip_entries, resolve_zip_entry, resolve_zip_entry_at
+from Backend.helper.zip_stream import resolve_zip_entry
 from Backend.logger import LOGGER
 import Backend.pyrofork.bot as botmod
 from Backend.pyrofork.bot import (
@@ -161,15 +161,6 @@ def warm_streamers() -> None:
 
 def _prefetch_for(index: int) -> tuple[int, int]:
     return _userbot_parallel() if index == USERBOT_CLIENT_INDEX else get_parallel_prefetch(len(_clients()) - 1)
-
-
-#----- Other bots that fetch chunks alongside the main one (split/zip media)
-def _extra_streamers(index: int, parallelism: int) -> list:
-    if index == USERBOT_CLIENT_INDEX or parallelism <= 1:
-        return []
-    clients = _clients()
-    others = sorted((i for i in clients if i != index), key=lambda i: work_loads.get(i, 0))
-    return [(i, _get_streamer(clients[i], i)) for i in others[:parallelism - 1]]
 
 
 #----- Run fetch(streamer) on the Userbot when it is the default streamer, else (or on failure) on the bot pool
@@ -346,21 +337,11 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
             request.headers.get("user-agent", ""),
         ))
 
-    if decoded.get("global") and await _bots_can_serve(decoded):
-        try:
-            return await _serve_global_via_bots(request, decoded, token, token_data, id)
-        except HTTPException as e:
-            if e.status_code == 416:
-                raise
-            LOGGER.warning(f"[STREAM] Bot pool could not serve a Global Search file ({e.detail}), using the user session")
-        except Exception as e:
-            LOGGER.warning(f"[STREAM] Bot pool could not serve a Global Search file, using the user session: {e}")
-
     if decoded.get("global"):
         if decoded.get("zip"):
             return await global_zip_media_streamer(
                 request=request, parts_payload=decoded["parts"],
-                token=token, token_data=token_data, stream_id_hash=id, entry=decoded.get("entry"),
+                token=token, token_data=token_data, stream_id_hash=id,
             )
         if "parts" in decoded:
             return await global_virtual_media_streamer(
@@ -376,7 +357,7 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
         if decoded.get("zip"):
             return await db_zip_media_streamer(
                 request=request, parts_payload=decoded["parts"],
-                token=token, token_data=token_data, stream_id_hash=id, entry=decoded.get("entry"),
+                token=token, token_data=token_data, stream_id_hash=id,
             )
         return await virtual_media_streamer(
             request=request, parts_payload=decoded["parts"],
@@ -389,40 +370,6 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
     chat_id = int(f"-100{decoded['chat_id']}")
     return await media_streamer(
         request=request, chat_id=chat_id, msg_id=int(msg_id),
-        token=token, token_data=token_data, stream_id_hash=id,
-    )
-
-
-#----- Global Search hits in channels the bots can read stream faster through the bot pool
-async def _bots_can_serve(decoded: dict) -> bool:
-    if _pool.get():
-        return False
-    refs = decoded.get("parts") or [decoded]
-    try:
-        chats = {int(r["chat_id"]) for r in refs}
-    except (KeyError, TypeError, ValueError):
-        return False
-    if len(chats) != 1:
-        return False
-    try:
-        return await channel_index.bots_can_read(next(iter(chats)))
-    except Exception:
-        return False
-
-
-async def _serve_global_via_bots(request: Request, decoded: dict, token: str, token_data: dict, id: str):
-    if "parts" in decoded:
-        if decoded.get("zip"):
-            return await db_zip_media_streamer(
-                request=request, parts_payload=decoded["parts"],
-                token=token, token_data=token_data, stream_id_hash=id, entry=decoded.get("entry"),
-            )
-        return await virtual_media_streamer(
-            request=request, parts_payload=decoded["parts"],
-            token=token, token_data=token_data, stream_id_hash=id,
-        )
-    return await media_streamer(
-        request=request, chat_id=int(decoded["chat_id"]), msg_id=int(decoded["msg_id"]),
         token=token, token_data=token_data, stream_id_hash=id,
     )
 
@@ -536,7 +483,6 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
         parts=parts, start=start, end=end, chunk_size=chunk_size,
         streamer=streamer, client_index=index, request=request, meta=meta,
         stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
-        extra_streamers=_extra_streamers(index, parallelism),
     )
     return StreamingResponse(body_gen, headers=common_headers, status_code=status, media_type=mime_type)
 
@@ -682,7 +628,7 @@ async def _read_virtual_range(parts, start, length, streamer, request, client_in
 #----- Stream a split ZIP archive (.zip.001/.002 ...) as its inner video, with seeking.
 #----- Only STORED (uncompressed) archives are seekable; the inner file bytes are served
 #----- directly at their offset inside the concatenated zip (no stream-unzip needed).
-async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, prefix_100, parallelism, prefetch_count, entry_hint=None):
+async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, prefix_100, parallelism, prefetch_count):
     if streamer is None:
         raise HTTPException(status_code=503, detail="ZIP streaming is unavailable (no client/session)")
 
@@ -693,11 +639,7 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     async def _read(off, length):
         return await _read_virtual_range(parts, off, length, streamer, request, client_index, parallelism, prefetch_count)
 
-    #----- Season zips: the stream id names which file inside the archive to play
-    if entry_hint:
-        entry = await resolve_zip_entry_at(_read, zip_size, entry_hint)
-    else:
-        entry = await resolve_zip_entry(_read, zip_size)
+    entry = await resolve_zip_entry(_read, zip_size)
     if not entry:
         raise HTTPException(status_code=415, detail="Unreadable or incomplete split archive")
     if entry["method"] != 0:
@@ -737,46 +679,26 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
         parts=parts, start=data_offset + start, end=data_offset + end, chunk_size=1024 * 1024,
         streamer=streamer, client_index=client_index, request=request, meta=meta,
         stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
-        extra_streamers=_extra_streamers(client_index, parallelism),
     )
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
 #----- ZIP split from Global Search (streamed via the Userbot session)
-async def global_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None, entry: dict = None):
+async def global_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None):
     return await _zip_media_streamer(
         request, parts_payload, token, token_data, stream_id_hash,
-        _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False, *_userbot_parallel(), entry_hint=entry,
+        _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False, *_userbot_parallel(),
     )
 
 
 #----- ZIP split from the indexed library (streamed via the multi-bot pool)
-async def db_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None, entry: dict = None):
+async def db_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None):
     index, streamer, _ = await _db_client(lambda s: resolve_virtual_parts(parts_payload[:1], s))
     parallelism, prefetch_count = _prefetch_for(index)
     return await _zip_media_streamer(
         request, parts_payload, token, token_data, stream_id_hash,
-        streamer, index, True, parallelism, prefetch_count, entry_hint=entry,
+        streamer, index, True, parallelism, prefetch_count,
     )
-
-
-#----- List the files inside an indexed zip (season packs). Reads only the archive's directory.
-async def list_archive_entries(parts_payload: list, use_userbot: bool) -> list:
-    if use_userbot:
-        streamer, index, prefix_100 = _get_userbot_streamer(), USERBOT_CLIENT_INDEX, False
-    else:
-        index, streamer, _ = await _db_client(lambda s: resolve_virtual_parts(parts_payload[:1], s))
-        prefix_100 = True
-    if streamer is None:
-        return []
-    parts, zip_size = await resolve_virtual_parts(parts_payload, streamer, prefix_100=prefix_100)
-    if not parts or zip_size <= 0:
-        return []
-
-    async def _read(off, length):
-        return await _read_virtual_range(parts, off, length, streamer, None, index, 1, 1)
-
-    return await list_zip_entries(_read, zip_size)
 
 
 #----- Live and recent stream telemetry, pruning stale active entries
