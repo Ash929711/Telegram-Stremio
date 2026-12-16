@@ -680,7 +680,8 @@ def matches_title(rec: Dict[str, Any], expected_title: str, year: Optional[int],
 # each episode inside is offered on its own episode card. Per-episode zips are untouched.
 
 PACK_SCAN_TIMEOUT = 25
-PACK_SCAN_RETRY = 6 * 3600
+PACK_SCAN_RETRY = 30 * 60
+PACK_SCAN_VERSION = 2
 PACK_SCAN_PER_REQUEST = 3
 PACK_SCAN_PER_CYCLE = 60
 PACK_MIN_EPISODE_BYTES = 30 * 1024 * 1024
@@ -705,7 +706,7 @@ def _pack_needs_scan(rec: Dict[str, Any]) -> bool:
     if not is_pack_candidate(rec):
         return False
     scan = rec.get("pack_scan")
-    if not scan:
+    if not scan or scan.get("v") != PACK_SCAN_VERSION:
         return True
     return not scan.get("ok") and time.time() - float(scan.get("at", 0)) > PACK_SCAN_RETRY
 
@@ -743,6 +744,7 @@ async def scan_pack(rec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
     if rec.get("kind") == "part":
         parts = await get_parts(rec)
         if not parts:
+            LOGGER.info(f"[ChannelIndex] season zip {rec.get('name')}: parts not complete yet, will retry")
             return None
         msg_ids = [int(p["msg_id"]) for p in parts]
     else:
@@ -758,11 +760,17 @@ async def scan_pack(rec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
         LOGGER.warning(f"[ChannelIndex] season zip scan failed for {rec.get('name')}: {e}")
         raw = None
     entries = _pack_entries(raw or [], rec)
-    scan = {"at": now, "ok": raw is not None and len(raw) > 0, "files": len(raw or []), "episodes": len(entries)}
+    scan = {"at": now, "ok": raw is not None and len(raw) > 0, "files": len(raw or []),
+            "episodes": len(entries), "v": PACK_SCAN_VERSION}
     await coll.update_one({"_id": rec["_id"]}, {"$set": {"pack_entries": entries, "pack_scan": scan}})
     rec["pack_entries"], rec["pack_scan"] = entries, scan
     if entries:
         LOGGER.info(f"[ChannelIndex] season zip {rec.get('name')}: {len(entries)} episode(s) inside")
+    elif raw:
+        sample = "; ".join(f"{e.get('name')} m={e.get('method')} s={e.get('size')}" for e in raw[:4])
+        LOGGER.info(f"[ChannelIndex] zip {rec.get('name')}: {len(raw)} file(s), no episodes usable [{sample}]")
+    else:
+        LOGGER.info(f"[ChannelIndex] zip {rec.get('name')}: could not read its file list")
     return entries
 
 
