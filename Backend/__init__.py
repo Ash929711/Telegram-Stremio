@@ -1,3 +1,7 @@
+from Backend.helper import mem_guard as _mem_guard
+
+_mem_guard.limit_arenas()
+
 from datetime import datetime
 from time import time
 
