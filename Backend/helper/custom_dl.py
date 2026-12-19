@@ -25,6 +25,19 @@ RECENT_STREAMS = deque(maxlen=20)
 STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
 
+# Chunks downloaded at the same time across ALL streams. One stream uses up to 6, so a
+# single video (or two at once) keeps its full speed; it only stops a burst of seeks or
+# extra players from pulling dozens of 1 MB chunks at once and running out of RAM.
+MAX_FETCHES_IN_FLIGHT = 12
+_fetch_slots: Optional[asyncio.Semaphore] = None
+
+
+def _get_fetch_slots() -> asyncio.Semaphore:
+    global _fetch_slots
+    if _fetch_slots is None:
+        _fetch_slots = asyncio.Semaphore(MAX_FETCHES_IN_FLIGHT)
+    return _fetch_slots
+
 
 async def _cleanup_stale_streams():
     while True:
@@ -213,14 +226,17 @@ class ByteStreamer:
             while tries < 3 and flood_tries < 5 and not stop_event.is_set():
                 c_idx, c_session, c_loc_box, c_refresh = session_pool[(seq_idx + tries) % len(session_pool)]
                 try:
-                    r = await asyncio.wait_for(
-                        c_session.send(
-                            raw.functions.upload.GetFile(
-                                location=c_loc_box[0], offset=off, limit=chunk_size
-                            )
-                        ),
-                        timeout=15.0,
-                    )
+                    async with _get_fetch_slots():
+                        if stop_event.is_set():
+                            break
+                        r = await asyncio.wait_for(
+                            c_session.send(
+                                raw.functions.upload.GetFile(
+                                    location=c_loc_box[0], offset=off, limit=chunk_size
+                                )
+                            ),
+                            timeout=15.0,
+                        )
                     chunk_bytes = getattr(r, "bytes", None) if r else None
 
                     if chunk_bytes == b"":
