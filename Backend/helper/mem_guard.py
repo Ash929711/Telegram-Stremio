@@ -1,22 +1,29 @@
-"""Give freed streaming memory back to the system so the server stays under its RAM limit.
+"""Keep the server under its RAM limit so the host never kills it (OOM).
 
 Every streamed chunk is a 1 MB buffer. Python frees them, but glibc keeps the freed
-space for itself, so the process size only grows until the host kills it (OOM).
-This module limits glibc to 2 memory arenas and calls malloc_trim() now and then,
-which returns that free space without touching anything that is still in use.
-Nothing here changes how files are fetched or streamed.
+space for itself, so the process size keeps growing. This module:
+  * limits glibc to 2 memory arenas,
+  * returns freed memory to the system with malloc_trim(),
+  * as a last resort, ends the running streams before the host would kill the whole
+    server (players simply reconnect and carry on).
+It runs in its own thread, so it keeps working even when the CPU is maxed out and the
+main event loop is too busy to run anything else. It never touches how files are fetched.
 """
 import asyncio
 import ctypes
+import threading
 import time
 
 from Backend.logger import LOGGER
 
 _M_ARENA_MAX = -8
-_IDLE_TRIM_MB = 150      # with no active streams, trim once the process is above this
-_BUSY_TRIM_MB = 300      # while streaming, trim once memory passes this (limit is 512 MB)
-_CHECK_EVERY = 5         # seconds between checks
-_BUSY_MIN_GAP = 15       # seconds between trims while streaming
+_TICK = 1.0          # seconds between memory checks
+_IDLE_TRIM_MB = 150  # no streams: trim once above this (at most every 10 s)
+_SOFT_MB = 320       # streaming: trim once above this (at most every 4 s)
+_HARD_MB = 430       # still above this after trimming: end the running streams (limit is 512)
+_TRIM_GAP = 4.0
+_IDLE_GAP = 10.0
+_SHED_GAP = 15.0
 
 _libc = None
 _started = False
@@ -76,24 +83,41 @@ def _active_streams() -> int:
         return 0
 
 
-async def _trim_loop():
-    last_trim = 0.0
+def _shed_streams() -> int:
+    """Runs on the event loop: end every running stream so its buffers are freed."""
+    try:
+        from Backend.helper.custom_dl import STREAM_STOPS
+        events = list(STREAM_STOPS.values())
+        for ev in events:
+            ev.set()
+        return len(events)
+    except Exception:
+        return 0
+
+
+def _watch(loop: asyncio.AbstractEventLoop) -> None:
+    last_trim = last_idle = last_shed = 0.0
     while True:
-        await asyncio.sleep(_CHECK_EVERY)
+        time.sleep(_TICK)
         try:
             rss = rss_mb()
-            now = time.time()
+            now = time.monotonic()
             busy = _active_streams() > 0
-            if busy:
-                due = rss >= _BUSY_TRIM_MB and now - last_trim >= _BUSY_MIN_GAP
-            else:
-                due = rss >= _IDLE_TRIM_MB
-            if not due:
-                continue
-            freed = trim()
-            last_trim = now
+            freed = 0.0
+            if busy or rss >= _SOFT_MB:
+                if rss >= _SOFT_MB and now - last_trim >= _TRIM_GAP:
+                    freed = trim()
+                    last_trim = now
+            elif rss >= _IDLE_TRIM_MB and now - last_idle >= _IDLE_GAP:
+                freed = trim()
+                last_idle = now
             if freed >= 30:
                 LOGGER.info(f"[MEM] Released {freed:.0f} MB back to the system (was {rss:.0f} MB, streams active: {busy})")
+            after = rss - freed
+            if after >= _HARD_MB and now - last_shed >= _SHED_GAP:
+                last_shed = now
+                LOGGER.warning(f"[MEM] {after:.0f} MB in use, close to the 512 MB limit: ending running streams so the server is not killed (players reconnect)")
+                loop.call_soon_threadsafe(_shed_streams)
         except Exception:
             pass
 
@@ -103,4 +127,5 @@ def start() -> None:
     if _started or not _load_libc():
         return
     _started = True
-    asyncio.get_event_loop().create_task(_trim_loop())
+    loop = asyncio.get_event_loop()
+    threading.Thread(target=_watch, args=(loop,), name="mem-guard", daemon=True).start()
