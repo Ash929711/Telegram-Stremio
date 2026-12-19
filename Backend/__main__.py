@@ -82,9 +82,6 @@ async def start_services():
         loop.create_task(server.serve())
         loop.create_task(ping())
 
-        from Backend.helper import mem_guard
-        mem_guard.start()
-
         from Backend.helper import channel_index
         channel_index.start_background(db)
 
