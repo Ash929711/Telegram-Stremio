@@ -21,23 +21,9 @@ from Backend.helper.bounded import BoundedDict
 from Backend.pyrofork.bot import client_avg_mbps, client_dc_map, client_failures, multi_clients, work_loads
 
 ACTIVE_STREAMS: Dict[str, Dict] = {}
-STREAM_STOPS: Dict[str, asyncio.Event] = {}  # stop switch per running stream (used by mem_guard)
 RECENT_STREAMS = deque(maxlen=20)
 STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
-
-# Chunks downloaded at the same time across ALL streams. One stream uses up to 6, so a
-# single video (or two at once) keeps its full speed; it only stops a burst of seeks or
-# extra players from pulling dozens of 1 MB chunks at once and running out of RAM.
-MAX_FETCHES_IN_FLIGHT = 12
-_fetch_slots: Optional[asyncio.Semaphore] = None
-
-
-def _get_fetch_slots() -> asyncio.Semaphore:
-    global _fetch_slots
-    if _fetch_slots is None:
-        _fetch_slots = asyncio.Semaphore(MAX_FETCHES_IN_FLIGHT)
-    return _fetch_slots
 
 
 async def _cleanup_stale_streams():
@@ -94,7 +80,7 @@ class ByteStreamer:
         _ensure_stale_cleaner()
 
     async def _prewarm_sessions(self):
-        common_dcs = [1, 4, 5]  # DCs that hold the library (no files on DC 2)
+        common_dcs = [1, 2, 4, 5]
         test_mode = await self.client.storage.test_mode()
         current_dc = await self.client.storage.dc_id()
         for dc in common_dcs:
@@ -227,17 +213,14 @@ class ByteStreamer:
             while tries < 3 and flood_tries < 5 and not stop_event.is_set():
                 c_idx, c_session, c_loc_box, c_refresh = session_pool[(seq_idx + tries) % len(session_pool)]
                 try:
-                    async with _get_fetch_slots():
-                        if stop_event.is_set():
-                            break
-                        r = await asyncio.wait_for(
-                            c_session.send(
-                                raw.functions.upload.GetFile(
-                                    location=c_loc_box[0], offset=off, limit=chunk_size
-                                )
-                            ),
-                            timeout=15.0,
-                        )
+                    r = await asyncio.wait_for(
+                        c_session.send(
+                            raw.functions.upload.GetFile(
+                                location=c_loc_box[0], offset=off, limit=chunk_size
+                            )
+                        ),
+                        timeout=15.0,
+                    )
                     chunk_bytes = getattr(r, "bytes", None) if r else None
 
                     if chunk_bytes == b"":
@@ -368,7 +351,6 @@ class ByteStreamer:
                     scheduled_tasks.clear()
 
         async def consumer_generator():
-            STREAM_STOPS[stream_id] = stop_event
             producer_task = asyncio.create_task(producer())
             current_part_idx = 1
             _disconnect_check_counter = 0
@@ -462,7 +444,6 @@ class ByteStreamer:
                     producer_task.cancel()
             finally:
                 stop_event.set()
-                STREAM_STOPS.pop(stream_id, None)
                 if not producer_task.done():
                     try:
                         producer_task.cancel()
