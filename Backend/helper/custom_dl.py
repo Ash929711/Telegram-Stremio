@@ -21,6 +21,7 @@ from Backend.helper.bounded import BoundedDict
 from Backend.pyrofork.bot import client_avg_mbps, client_dc_map, client_failures, multi_clients, work_loads
 
 ACTIVE_STREAMS: Dict[str, Dict] = {}
+STREAM_STOPS: Dict[str, asyncio.Event] = {}  # stop switch per running stream (used by mem_guard)
 RECENT_STREAMS = deque(maxlen=20)
 STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
@@ -93,7 +94,7 @@ class ByteStreamer:
         _ensure_stale_cleaner()
 
     async def _prewarm_sessions(self):
-        common_dcs = [1, 2, 4, 5]
+        common_dcs = [1, 4, 5]  # DCs that hold the library (no files on DC 2)
         test_mode = await self.client.storage.test_mode()
         current_dc = await self.client.storage.dc_id()
         for dc in common_dcs:
@@ -367,6 +368,7 @@ class ByteStreamer:
                     scheduled_tasks.clear()
 
         async def consumer_generator():
+            STREAM_STOPS[stream_id] = stop_event
             producer_task = asyncio.create_task(producer())
             current_part_idx = 1
             _disconnect_check_counter = 0
@@ -460,6 +462,7 @@ class ByteStreamer:
                     producer_task.cancel()
             finally:
                 stop_event.set()
+                STREAM_STOPS.pop(stream_id, None)
                 if not producer_task.done():
                     try:
                         producer_task.cancel()
