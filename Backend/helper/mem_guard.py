@@ -14,9 +14,9 @@ from Backend.logger import LOGGER
 
 _M_ARENA_MAX = -8
 _IDLE_TRIM_MB = 150      # with no active streams, trim once the process is above this
-_BUSY_TRIM_MB = 360      # while streaming, trim only when getting close to the 512 MB limit
-_CHECK_EVERY = 10        # seconds between checks
-_BUSY_MIN_GAP = 20       # seconds between trims while streaming
+_BUSY_TRIM_MB = 300      # while streaming, trim once memory passes this (limit is 512 MB)
+_CHECK_EVERY = 5         # seconds between checks
+_BUSY_MIN_GAP = 15       # seconds between trims while streaming
 
 _libc = None
 _started = False
