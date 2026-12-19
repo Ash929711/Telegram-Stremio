@@ -17,7 +17,7 @@ from Backend import db
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
-from Backend.helper import own_bots
+from Backend.helper import channel_index, own_bots
 from Backend.helper.cf_stream import cf_stream_url
 from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer
 from Backend.helper.encrypt import decode_string, encode_string
@@ -161,6 +161,15 @@ def warm_streamers() -> None:
 
 def _prefetch_for(index: int) -> tuple[int, int]:
     return _userbot_parallel() if index == USERBOT_CLIENT_INDEX else get_parallel_prefetch(len(_clients()) - 1)
+
+
+#----- Other bots that fetch chunks alongside the main one (split/zip media)
+def _extra_streamers(index: int, parallelism: int) -> list:
+    if index == USERBOT_CLIENT_INDEX or parallelism <= 1:
+        return []
+    clients = _clients()
+    others = sorted((i for i in clients if i != index), key=lambda i: work_loads.get(i, 0))
+    return [(i, _get_streamer(clients[i], i)) for i in others[:parallelism - 1]]
 
 
 #----- Run fetch(streamer) on the Userbot when it is the default streamer, else (or on failure) on the bot pool
@@ -337,6 +346,16 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
             request.headers.get("user-agent", ""),
         ))
 
+    if decoded.get("global") and await _bots_can_serve(decoded):
+        try:
+            return await _serve_global_via_bots(request, decoded, token, token_data, id)
+        except HTTPException as e:
+            if e.status_code == 416:
+                raise
+            LOGGER.warning(f"[STREAM] Bot pool could not serve a Global Search file ({e.detail}), using the user session")
+        except Exception as e:
+            LOGGER.warning(f"[STREAM] Bot pool could not serve a Global Search file, using the user session: {e}")
+
     if decoded.get("global"):
         if decoded.get("zip"):
             return await global_zip_media_streamer(
@@ -370,6 +389,36 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
     chat_id = int(f"-100{decoded['chat_id']}")
     return await media_streamer(
         request=request, chat_id=chat_id, msg_id=int(msg_id),
+        token=token, token_data=token_data, stream_id_hash=id,
+    )
+
+
+#----- Global Search hits in channels the bots can read stream faster through the bot pool
+async def _bots_can_serve(decoded: dict) -> bool:
+    if _pool.get():
+        return False
+    refs = decoded.get("parts") or [decoded]
+    try:
+        chats = {int(r["chat_id"]) for r in refs}
+    except (KeyError, TypeError, ValueError):
+        return False
+    if len(chats) != 1:
+        return False
+    try:
+        return await channel_index.bots_can_read(next(iter(chats)))
+    except Exception:
+        return False
+
+
+async def _serve_global_via_bots(request: Request, decoded: dict, token: str, token_data: dict, id: str):
+    if "parts" in decoded:
+        streamer_fn = db_zip_media_streamer if decoded.get("zip") else virtual_media_streamer
+        return await streamer_fn(
+            request=request, parts_payload=decoded["parts"],
+            token=token, token_data=token_data, stream_id_hash=id,
+        )
+    return await media_streamer(
+        request=request, chat_id=int(decoded["chat_id"]), msg_id=int(decoded["msg_id"]),
         token=token, token_data=token_data, stream_id_hash=id,
     )
 
@@ -483,6 +532,7 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
         parts=parts, start=start, end=end, chunk_size=chunk_size,
         streamer=streamer, client_index=index, request=request, meta=meta,
         stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
+        extra_streamers=_extra_streamers(index, parallelism),
     )
     return StreamingResponse(body_gen, headers=common_headers, status_code=status, media_type=mime_type)
 
@@ -679,6 +729,7 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
         parts=parts, start=data_offset + start, end=data_offset + end, chunk_size=1024 * 1024,
         streamer=streamer, client_index=client_index, request=request, meta=meta,
         stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
+        extra_streamers=_extra_streamers(client_index, parallelism),
     )
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
