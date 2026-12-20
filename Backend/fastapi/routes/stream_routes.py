@@ -675,6 +675,31 @@ async def _read_virtual_range(parts, start, length, streamer, request, client_in
     return bytes(buf[:length])
 
 
+#----- Where the video sits inside each split zip never changes, so remember it (12 h, 300 zips)
+_ZIP_ENTRY_CACHE: Dict[tuple, tuple] = {}
+_ZIP_ENTRY_TTL = 12 * 3600
+_ZIP_ENTRY_MAX = 300
+
+
+def _zip_cache_key(parts: list, zip_size: int) -> tuple:
+    return (zip_size,) + tuple((p["chat_id"], p["msg_id"], p["size"]) for p in parts)
+
+
+def _zip_cache_get(key: tuple):
+    hit = _ZIP_ENTRY_CACHE.get(key)
+    if hit and time.time() - hit[0] < _ZIP_ENTRY_TTL:
+        return dict(hit[1])
+    _ZIP_ENTRY_CACHE.pop(key, None)
+    return None
+
+
+def _zip_cache_put(key: tuple, entry: dict) -> None:
+    if len(_ZIP_ENTRY_CACHE) >= _ZIP_ENTRY_MAX:
+        oldest = min(_ZIP_ENTRY_CACHE, key=lambda k: _ZIP_ENTRY_CACHE[k][0])
+        _ZIP_ENTRY_CACHE.pop(oldest, None)
+    _ZIP_ENTRY_CACHE[key] = (time.time(), dict(entry))
+
+
 #----- Stream a split ZIP archive (.zip.001/.002 ...) as its inner video, with seeking.
 #----- Only STORED (uncompressed) archives are seekable; the inner file bytes are served
 #----- directly at their offset inside the concatenated zip (no stream-unzip needed).
@@ -689,7 +714,12 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     async def _read(off, length):
         return await _read_virtual_range(parts, off, length, streamer, request, client_index, parallelism, prefetch_count)
 
-    entry = await resolve_zip_entry(_read, zip_size)
+    cache_key = _zip_cache_key(parts, zip_size)
+    entry = _zip_cache_get(cache_key)
+    if entry is None:
+        entry = await resolve_zip_entry(_read, zip_size)
+        if entry and entry.get("method") == 0 and entry.get("size", 0) > 0:
+            _zip_cache_put(cache_key, entry)
     if not entry:
         raise HTTPException(status_code=415, detail="Unreadable or incomplete split archive")
     if entry["method"] != 0:
