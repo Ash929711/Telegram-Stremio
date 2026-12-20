@@ -16,11 +16,21 @@ async def resolve_virtual_parts(
 ) -> Tuple[List[Dict], int]:
     parts: List[Dict] = []
     cum = 0
-    for idx, p in enumerate(parts_payload):
+    refs = []
+    for p in parts_payload:
         raw_chat = int(p["chat_id"])
         chat_id = int(f"-100{raw_chat}") if prefix_100 and raw_chat > 0 else raw_chat
-        msg_id = int(p["msg_id"])
-        file_id = await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
+        refs.append((chat_id, int(p["msg_id"])))
+
+    #----- Look the parts up together instead of one round trip after another
+    gate = asyncio.Semaphore(6)
+
+    async def _props(chat_id: int, msg_id: int):
+        async with gate:
+            return await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
+
+    file_ids = await asyncio.gather(*[_props(c, m) for c, m in refs])
+    for idx, ((chat_id, msg_id), file_id) in enumerate(zip(refs, file_ids)):
         size = file_id.file_size
         parts.append({
             "index": idx,
