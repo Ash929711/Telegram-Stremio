@@ -127,10 +127,10 @@ async def decay_client_failures() -> None:
 
 #----- Parallelism/prefetch factor scaled by the number of clients
 def get_parallel_prefetch(client_count: int) -> tuple[int, int]:
-    """Chunks fetched at once for the bot pool: one per bot (2..6), or the 'stream_parallel_bots' setting."""
+    """Chunks fetched at once for the bot pool: one per bot (2..6), or the 'stream_parallel_bots' setting (max 12)."""
     forced = _int_setting("stream_parallel_bots", 0)
     value = forced if forced > 0 else min(max(client_count + 1, 2), 6)
-    value = min(max(value, 1), 8)
+    value = min(max(value, 1), 12)
     return value, value + 2
 
 
