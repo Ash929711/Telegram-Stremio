@@ -35,7 +35,8 @@ from Backend.fastapi.routes import stream_routes as sr
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.encrypt import decode_string
 from Backend.helper.settings_manager import SettingsManager
-from Backend.helper.webdav_fs import VNode, fs, normalize_path
+from Backend.helper.webdav_channels import fs
+from Backend.helper.webdav_fs import VNode, normalize_path
 from Backend.logger import LOGGER
 
 router = APIRouter(tags=["WebDAV"])
@@ -175,6 +176,16 @@ async def _stream_video(request: Request, node: VNode, token: str, token_data: d
     sid = node.stream_id
 
     # Same dispatch order as stream_routes.stream_handler
+    if decoded.get("global") and await sr._bots_can_serve(decoded):
+        try:
+            return await sr._serve_global_via_bots(request, decoded, token, token_data, sid)
+        except HTTPException as e:
+            if e.status_code == 416:
+                raise
+            LOGGER.warning("[WebDAV] bot pool could not serve file (%s), using the user session", e.detail)
+        except Exception as e:
+            LOGGER.warning("[WebDAV] bot pool could not serve file, using the user session: %s", e)
+
     if decoded.get("global"):
         if decoded.get("zip"):
             return await sr.global_zip_media_streamer(
@@ -311,7 +322,7 @@ async def webdav_get(request: Request, token: str, path: str = ""):
             return Response(status_code=200, headers=headers)
         return Response(content=node.nfo_body, media_type=node.content_type, headers=headers)
 
-    if node.kind in ("movie_video", "episode_video"):
+    if node.kind in ("movie_video", "episode_video", "channel_video"):
         if request.method == "HEAD":
             return Response(
                 status_code=200,
