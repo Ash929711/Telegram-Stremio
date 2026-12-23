@@ -75,3 +75,11 @@ async def cf_usage(request: Request):
         except Exception as e:
             LOGGER.error(f"[CF] Live stream report failed: {e}")
     return {"ok": True}
+
+
+#----- "Telegram Global" search row (registered here so it is matched before the generic Stremio routes)
+try:
+    from Backend.fastapi.routes.tg_global_routes import router as tg_global_router
+    router.include_router(tg_global_router)
+except Exception as e:
+    LOGGER.warning(f"[TG GLOBAL] not loaded: {e}")
