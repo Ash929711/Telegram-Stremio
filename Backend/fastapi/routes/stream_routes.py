@@ -2,6 +2,7 @@ import asyncio
 import math
 import mimetypes
 import secrets
+import re
 import time
 from collections import deque
 from contextvars import ContextVar
@@ -231,6 +232,7 @@ def _build_stream_headers(mime_type, file_name, req_length, range_header, start,
 
 _thumb_cache = BoundedDict(200)
 _THUMB_CACHE_TTL = 3600
+_thumb_blocked = {}  #----- client -> time its Telegram wait ends
 
 
 #----- Serve a Telegram video/document thumbnail (public, used as artwork)
@@ -258,6 +260,8 @@ async def thumb_handler(id: str):
             if not multi_clients:
                 raise HTTPException(status_code=503, detail="No client available")
             client = multi_clients[select_best_client(0)]
+        if now < _thumb_blocked.get(client.name, 0):
+            raise HTTPException(status_code=503, detail="Thumbnail paused (Telegram wait)")
         try:
             message = await client.get_messages(chat_id, msg_id)
             target = get_thumb_download_target(message)
@@ -269,6 +273,9 @@ async def thumb_handler(id: str):
         except HTTPException:
             raise
         except Exception as e:
+            flood = re.search(r"wait of (\d+) second", str(e), re.IGNORECASE)
+            if flood:
+                _thumb_blocked[client.name] = time.time() + int(flood.group(1))
             LOGGER.warning(f"[THUMB] fetch failed for {id}: {e}")
             raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         _thumb_cache[id] = (data, now + _THUMB_CACHE_TTL)

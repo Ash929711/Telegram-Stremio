@@ -63,6 +63,10 @@ def _ensure_stale_cleaner():
 
 
 #----- Telegram file byte streamer with prefetch, multi-client parallelism, and telemetry
+HEDGE_AFTER = 3.0
+_DRAINING: set = set()
+
+
 class ByteStreamer:
     CHUNK_SIZE = 1024 * 1024
     CLEAN_INTERVAL = 30 * 60
@@ -207,20 +211,36 @@ class ByteStreamer:
                 except Exception as e:
                     LOGGER.warning("Skipping extra client %s (session setup failed): %s", ec_idx, e)
 
-        async def fetch_chunk_with_retries(seq_idx: int, off: int) -> Tuple[int, Optional[bytes]]:
+        #----- Give each chunk to the bot likely to answer soonest (requests in flight x recent reply time)
+        busy = [0] * len(session_pool)
+        reply_time = [1.0] * len(session_pool)
+
+        def pick_bot(used: set) -> int:
+            choices = [i for i in range(len(session_pool)) if i not in used]
+            if not choices:
+                used.clear()
+                choices = list(range(len(session_pool)))
+            best = min(choices, key=lambda i: (busy[i] + 1) * reply_time[i])
+            used.add(best)
+            return best
+
+        async def fetch_chunk_with_retries(seq_idx: int, off: int, used: Optional[set] = None) -> Tuple[int, Optional[bytes]]:
+            used = set() if used is None else used
             tries = 0
             flood_tries = 0
-            while tries < 3 and flood_tries < 5 and not stop_event.is_set():
-                c_idx, c_session, c_loc_box, c_refresh = session_pool[(seq_idx + tries) % len(session_pool)]
+            while tries < 6 and flood_tries < 5 and not stop_event.is_set():
+                slot = pick_bot(used)
+                c_idx, c_session, c_loc_box, c_refresh = session_pool[slot]
+                busy[slot] += 1
+                sent_at = time.time()
                 try:
-                    r = await asyncio.wait_for(
-                        c_session.send(
-                            raw.functions.upload.GetFile(
-                                location=c_loc_box[0], offset=off, limit=chunk_size
-                            )
+                    r = await c_session.send(
+                        raw.functions.upload.GetFile(
+                            location=c_loc_box[0], offset=off, limit=chunk_size
                         ),
                         timeout=15.0,
                     )
+                    reply_time[slot] = 0.7 * reply_time[slot] + 0.3 * (time.time() - sent_at)
                     chunk_bytes = getattr(r, "bytes", None) if r else None
 
                     if chunk_bytes == b"":
@@ -228,8 +248,9 @@ class ByteStreamer:
 
                     return seq_idx, chunk_bytes
 
-                except asyncio.TimeoutError:
+                except (asyncio.TimeoutError, TimeoutError):
                     tries += 1
+                    reply_time[slot] = 15.0
                     client_failures[c_idx] = client_failures.get(c_idx, 0) + 1
                     await asyncio.sleep(min(0.5 * (2 ** (tries - 1)), 10.0))
 
@@ -239,6 +260,7 @@ class ByteStreamer:
                     if "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
                         await c_refresh()
 
+                    reply_time[slot] = max(reply_time[slot], 5.0)
                     flood_m = re.search(r'wait of (\d+) second', err_str, re.IGNORECASE)
                     if flood_m:
                         required = float(flood_m.group(1))
@@ -250,6 +272,35 @@ class ByteStreamer:
                         tries += 1
                         backoff = min(0.5 * (2 ** (tries - 1)), 10.0)
                         await asyncio.sleep(backoff)
+                finally:
+                    busy[slot] -= 1
+            return seq_idx, None
+
+        #----- If the chunk the player is waiting for is slow, ask a second bot too; first answer wins.
+        #----- The slower request is left to finish: cancelling it would leave its reply in memory.
+        head = [0]
+
+        async def fetch_hedged(seq_idx: int, off: int) -> Tuple[int, Optional[bytes]]:
+            used: set = set()
+            first = asyncio.create_task(fetch_chunk_with_retries(seq_idx, off, used))
+            running = {first}
+            wait_for_hedge = HEDGE_AFTER
+            while len(session_pool) > 1:
+                done, _ = await asyncio.wait(running, timeout=wait_for_hedge)
+                if done:
+                    return first.result()
+                if head[0] == seq_idx:
+                    running.add(asyncio.create_task(fetch_chunk_with_retries(seq_idx, off, used)))
+                    break
+                wait_for_hedge = 0.5
+            while running:
+                done, running = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t.result()[1] is not None:
+                        for loser in running:
+                            _DRAINING.add(loser)
+                            loser.add_done_callback(_DRAINING.discard)
+                        return t.result()
             return seq_idx, None
 
         async def producer():
@@ -268,7 +319,7 @@ class ByteStreamer:
                 for i in range(initial):
                     seq = next_to_schedule
                     off = offset + seq * chunk_size
-                    task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
+                    task = asyncio.create_task(fetch_hedged(seq, off))
                     scheduled_tasks[seq] = task
                     next_to_schedule += 1
 
@@ -279,7 +330,7 @@ class ByteStreamer:
                     if not scheduled_tasks:
                         seq = next_to_schedule
                         off = offset + seq * chunk_size
-                        task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
+                        task = asyncio.create_task(fetch_hedged(seq, off))
                         scheduled_tasks[seq] = task
                         next_to_schedule += 1
 
@@ -308,7 +359,7 @@ class ByteStreamer:
                             if next_to_schedule < part_count:
                                 seq = next_to_schedule
                                 off = offset + seq * chunk_size
-                                task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
+                                task = asyncio.create_task(fetch_hedged(seq, off))
                                 scheduled_tasks[seq] = task
                                 next_to_schedule += 1
 
@@ -323,6 +374,7 @@ class ByteStreamer:
                         chunk_bytes = results_buffer.pop(next_to_put)
                         await q.put((offset + next_to_put * chunk_size, chunk_bytes))
                         next_to_put += 1
+                        head[0] = next_to_put
 
                 await q.put((None, None))
 
@@ -340,15 +392,10 @@ class ByteStreamer:
                     pass
             finally:
                 stop_event.set()
-                if scheduled_tasks:
-                    for t in scheduled_tasks.values():
-                        if not t.done():
-                            t.cancel()
-                    try:
-                        await asyncio.gather(*scheduled_tasks.values(), return_exceptions=True)
-                    except Exception:
-                        pass
-                    scheduled_tasks.clear()
+                for t in scheduled_tasks.values():
+                    _DRAINING.add(t)
+                    t.add_done_callback(_DRAINING.discard)
+                scheduled_tasks.clear()
 
         async def consumer_generator():
             producer_task = asyncio.create_task(producer())
@@ -520,15 +567,23 @@ class ByteStreamer:
             await session.start()
 
             if dc != current_dc:
-                for _ in range(6):
-                    try:
-                        exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc))
-                        await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
-                        break
-                    except AuthBytesInvalid:
-                        await asyncio.sleep(0.5)
-                    except OSError:
-                        await asyncio.sleep(1)
+                imported = False
+                try:
+                    for _ in range(6):
+                        try:
+                            exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc))
+                            await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
+                            imported = True
+                            break
+                        except AuthBytesInvalid:
+                            await asyncio.sleep(0.5)
+                        except OSError:
+                            await asyncio.sleep(1)
+                finally:
+                    if not imported:
+                        await session.stop()
+                if not imported:
+                    raise ConnectionError(f"Could not log in to DC{dc}")
 
             self.client.media_sessions[dc] = session
             return session
